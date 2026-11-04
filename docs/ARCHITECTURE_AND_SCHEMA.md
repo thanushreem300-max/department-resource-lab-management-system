@@ -6,12 +6,12 @@
 
 ### 1. Architectural System Overview
 
-The Department Resource & Lab Management System (DRLMS) is a centralized, role-gated web platform built with Python, Django, and PostgreSQL. It delivers strict governance, custody tracking, and scheduling across all departmental laboratories, high-value physical assets, consumable stocks, and facility reservations.
+The Department Resource & Lab Management System (DRLMS) is a secure, role-gated web platform designed for academic departments. It governs departmental laboratories, serialized high-value apparatus, consumable bench supplies, space reservations, and maintenance lifecycles.
 
 ```mermaid
 flowchart TD
     subgraph Presentation ["Presentation Layer (Django Templates + Bootstrap 5.3)"]
-        UI_Student["Student & Scholar Dashboard<br/>(Asset Catalog, Request Wizard, Room Booking)"]
+        UI_Student["Student & Scholar Dashboard<br/>(Asset Catalog, Multi-item Request Wizard, Room Booking)"]
         UI_Faculty["Faculty Member Dashboard<br/>(Endorsement Queue, Class Lab Bookings)"]
         UI_Incharge["Lab Technician / In-Charge Console<br/>(Inventory, Handover/Dispatch, Returns, Checkups)"]
         UI_Admin["Department Admin & HOD Command Center<br/>(All Labs, RBAC Admin, System Reports, Auditing)"]
@@ -23,20 +23,21 @@ flowchart TD
 
         subgraph ModularApps ["Five Domain Modules"]
             UsersApp["apps.users<br/>Custom User Model & Role Profiles"]
-            DeptsApp["apps.departments<br/>Departments, Labs & Room Reservation Engine"]
+            DeptsApp["apps.departments<br/>Depts, Labs & Room Reservation Engine (B-Tree GiST Exclusion)"]
             InventoryApp["apps.inventory<br/>Serialized Assets, Consumables & Stock Audits"]
-            RequestsApp["apps.requests<br/>Borrowing Lifecycle: Endorsements, Dispatches & Returns"]
-            MntApp["apps.maintenance<br/>Incident Tickets, Repair Records & Health State"]
+            RequestsApp["apps.requests<br/>Multi-Item Borrowing Lifecycle: Header, Line Items, Dispatch, Returns"]
+            MntApp["apps.maintenance<br/>Incident Tickets, Repair Records & Equipment Health"]
         end
 
-        AuditSubsystem["apps.core.signals<br/>Automated JSON Audit Logger"]
+        AuditSubsystem["apps.core.audit<br/>Immutable Tamper-Proof Audit Logger (DB Triggers & App Locks)"]
+        CronOverdue["apps.requests.management<br/>Scheduled Overdue Detection Command"]
     end
 
     subgraph DataPersistence ["PostgreSQL 16+ Database Layer"]
         PG_Users[(users_user)]
         PG_Depts[(departments_department<br/>departments_laboratory<br/>departments_labreservation)]
         PG_Inv[(inventory_resourcecategory<br/>inventory_resource<br/>inventory_consumableitem<br/>inventory_consumabledisbursement)]
-        PG_Req[(requests_borrowingrequest<br/>requests_facultyendorsement<br/>requests_dispatchrecord<br/>requests_returnrecord)]
+        PG_Req[(requests_borrowingrequest<br/>requests_borrowingrequestitem<br/>requests_facultyendorsement<br/>requests_dispatchrecord<br/>requests_returnrecord)]
         PG_Mnt[(maintenance_maintenanceticket<br/>maintenance_repairhistory)]
         PG_Audit[(core_auditlog)]
     end
@@ -44,6 +45,8 @@ flowchart TD
     Presentation --> AuthMid --> RBAC --> ModularApps
     ModularApps --> AuditSubsystem
     ModularApps --> DataPersistence
+    CronOverdue --> RequestsApp
+    AuditSubsystem --> PG_Audit
 ```
 
 ---
@@ -73,7 +76,8 @@ erDiagram
     USER ||--o{ MAINTENANCE_TICKET : "reports_defect"
     USER ||--o{ AUDIT_LOG : "triggers_action"
 
-    RESOURCE ||--o{ BORROWING_REQUEST : "borrowed_in"
+    BORROWING_REQUEST ||--|{ BORROWING_REQUEST_ITEM : "contains_items"
+    RESOURCE ||--o{ BORROWING_REQUEST_ITEM : "requested_as_item"
     RESOURCE ||--o{ MAINTENANCE_TICKET : "undergoes_maintenance"
 
     CONSUMABLE_ITEM ||--o{ CONSUMABLE_DISBURSEMENT : "disbursed_from"
@@ -117,6 +121,7 @@ erDiagram
         date reservation_date
         time start_time
         time end_time
+        tstzrange time_slot "Exclusion Constraint (btree_gist)"
         string status "PENDING, APPROVED, REJECTED, CANCELLED"
     }
 
@@ -160,10 +165,19 @@ erDiagram
         uuid id PK
         string tracking_code UK
         uuid requester_id FK
-        uuid resource_id FK
         datetime requested_start
         datetime requested_end
         string status "DRAFT, SUBMITTED, FACULTY_ENDORSED, DISPATCHED, RETURNED, OVERDUE"
+    }
+
+    BORROWING_REQUEST_ITEM {
+        uuid id PK
+        uuid request_id FK
+        uuid resource_id FK
+        int quantity
+        string item_status "PENDING, APPROVED, DISPATCHED, RETURNED, DAMAGED, REJECTED"
+        string condition_at_dispatch
+        string condition_at_return
     }
 
     FACULTY_ENDORSEMENT {
@@ -179,7 +193,7 @@ erDiagram
         uuid request_id FK,UK
         uuid dispatched_by_id FK
         datetime dispatched_at
-        string initial_condition
+        boolean borrower_acknowledged
     }
 
     RETURN_RECORD {
@@ -187,8 +201,8 @@ erDiagram
         uuid request_id FK,UK
         uuid received_by_id FK
         datetime returned_at
-        string return_condition
         boolean is_late
+        decimal penalty_amount
     }
 
     MAINTENANCE_TICKET {
@@ -215,6 +229,7 @@ erDiagram
         string target_model
         string target_object_id
         datetime timestamp
+        json changes "Immutable - DB Rules & App Locks"
     }
 ```
 
@@ -312,7 +327,7 @@ Physical laboratories under a department housing resources and workstations.
 ---
 
 ##### Model: `LabReservation` (`departments_labreservation`)
-Time-slot based room/space reservation to prevent scheduling conflicts for classes, exams, or student team practicals.
+Time-slot based room/space reservation with PostgreSQL exclusion constraints ensuring concurrent bookings cannot create overlaps.
 
 | Field Name | Django ORM Field Type | Null / Blank | Constraints & Options | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -324,27 +339,40 @@ Time-slot based room/space reservation to prevent scheduling conflicts for class
 | `reservation_date` | `models.DateField` | `False / False` | `db_index=True` | Date of the reservation |
 | `start_time` | `models.TimeField` | `False / False` | - | Slot starting time |
 | `end_time` | `models.TimeField` | `False / False` | - | Slot ending time |
+| `timespan` | `models.DateTimeField` (stored as `DateTimeRangeField` in Postgres) | `False / False` | Generated/computed as `[start_datetime, end_datetime)` | Combined timestamp range for GiST indexing |
 | `expected_attendees` | `models.PositiveIntegerField` | `False / False` | `default=1` | Headcount of participants |
 | `status` | `models.CharField` | `False / False` | `max_length=20`, `choices=ReservationStatus.choices`, `default='PENDING'`, `db_index=True` | Booking state |
 | `approved_by` | `models.ForeignKey` | `True / True` | `to='users.User'`, `on_delete=models.SET_NULL`, `related_name='approved_lab_reservations'` | In-charge/Admin approver |
 | `decision_notes` | `models.TextField` | `True / True` | - | Remarks by approving authority |
 | `created_at` | `models.DateTimeField` | `False / False` | `auto_now_add=True` | Submission timestamp |
 
+- **PostgreSQL Database Exclusion Constraint**:
+  ```python
+  from django.contrib.postgres.constraints import ExclusionConstraint
+  from django.contrib.postgres.fields import RangeOperators
+
+  class Meta:
+      constraints = [
+          ExclusionConstraint(
+              name='exclude_overlapping_lab_reservations',
+              expressions=[
+                  ('laboratory', RangeOperators.EQUAL),
+                  ('timespan', RangeOperators.OVERLAPS),
+              ],
+              condition=models.Q(status__in=['APPROVED', 'PENDING']),
+          )
+      ]
+  ```
+  *(Requires enabling the PostgreSQL `btree_gist` extension in the initial migration: `BtreeGistExtension()`)*.
 - **Status Choices (`ReservationStatus`)**:
   - `PENDING = 'PENDING', 'Pending Review'`
   - `APPROVED = 'APPROVED', 'Approved / Confirmed'`
   - `REJECTED = 'REJECTED', 'Rejected'`
   - `CANCELLED = 'CANCELLED', 'Cancelled by User'`
-- **Status Transitions**:
-  - `PENDING` $\rightarrow$ `APPROVED` (by Lab In-Charge or Admin)
-  - `PENDING` $\rightarrow$ `REJECTED` (by Lab In-Charge or Admin)
-  - `PENDING` $\rightarrow$ `CANCELLED` (by requester before approval)
-  - `APPROVED` $\rightarrow$ `CANCELLED` (by Admin or requester with reason)
 - **Validation Rules**:
   - `end_time` must be strictly after `start_time`.
   - `reservation_date` cannot be in the past (`reservation_date >= timezone.now().date()`).
   - `expected_attendees` cannot exceed `laboratory.seating_capacity`.
-  - **No-Overlap Constraint**: For the same `laboratory` and `reservation_date`, no two active (`APPROVED` or `PENDING`) reservations can have overlapping `(start_time, end_time)`. Checked in Django `clean()` and database partial exclusion / overlap indexes.
 
 ---
 
@@ -361,10 +389,6 @@ High-level classification distinguishing between durable serialized apparatus an
 | `description` | `models.TextField` | `True / True` | - | Category details & safety classifications |
 | `is_consumable` | `models.BooleanField` | `False / False` | `default=False`, `db_index=True` | `False` = Durable Serialized Asset; `True` = Batch Consumable |
 | `created_at` | `models.DateTimeField` | `False / False` | `auto_now_add=True` | Creation timestamp |
-
-- **Relationships**:
-  - `resources`: One-to-Many with `Resource` (when `is_consumable=False`).
-  - `consumable_items`: One-to-Many with `ConsumableItem` (when `is_consumable=True`).
 
 ---
 
@@ -403,22 +427,13 @@ Individual physical, serialized assets (durable lab equipment, instruments, test
   - `GOOD = 'GOOD', 'Good / Fully Functional'`
   - `FAIR = 'FAIR', 'Fair / Minor Wear'`
   - `DAMAGED = 'DAMAGED', 'Damaged / Needs Service'`
-- **Status Transitions**:
-  - `AVAILABLE` $\rightarrow$ `RESERVED` (when borrowing request is endorsed & scheduled)
-  - `RESERVED` $\rightarrow$ `ISSUED` (upon physical dispatch by Lab In-Charge)
-  - `RESERVED` $\rightarrow$ `AVAILABLE` (if scheduled request is cancelled)
-  - `ISSUED` $\rightarrow$ `AVAILABLE` (upon return in `EXCELLENT`/`GOOD`/`FAIR` condition)
-  - `ISSUED` $\rightarrow$ `IN_MAINTENANCE` (upon return in `DAMAGED` condition)
-  - `AVAILABLE` $\rightarrow$ `IN_MAINTENANCE` (upon defect reported during routine check)
-  - `IN_MAINTENANCE` $\rightarrow$ `AVAILABLE` (after repair ticket resolution & sign-off)
-  - `IN_MAINTENANCE` $\rightarrow$ `DECOMMISSIONED` (if deemed beyond economical repair)
 - **Constraints & Indexes**:
   - `UniqueConstraint(fields=['asset_tag'], name='unique_resource_asset_tag')`
   - `Index(fields=['laboratory', 'status'], name='idx_res_lab_status')`
   - `Index(fields=['category', 'status'], name='idx_res_cat_status')`
 - **Validation Rules**:
   - Category must have `is_consumable=False`.
-  - `asset_tag` must be unique across all resources.
+  - All status transitions must execute inside `transaction.atomic()` with `select_for_update()` locking.
 
 ---
 
@@ -439,12 +454,6 @@ Batch-tracked items depleted upon use (e.g., resistors, solder wire, IC chips, s
 | `storage_location` | `models.CharField` | `False / False` | `max_length=150` | Storage bin / drawer (e.g. "Drawer C4, Component Bay") |
 | `updated_at` | `models.DateTimeField` | `False / False` | `auto_now=True` | Last stock adjustment timestamp |
 
-- **Unit of Measure Choices (`UnitOfMeasure`)**:
-  - `PIECE = 'PIECE', 'Piece / Unit'`
-  - `BOX = 'BOX', 'Box / Pack'`
-  - `METRE = 'METRE', 'Metre'`
-  - `ROLL = 'ROLL', 'Roll'`
-  - `LITRE = 'LITRE', 'Litre'`
 - **Validation Rules**:
   - Category must have `is_consumable=True`.
   - `quantity_on_hand` cannot be negative.
@@ -473,30 +482,23 @@ Immutable ledger record for consumable item issuance to students/faculty.
 #### 3.4 Module: `apps.requests`
 
 ##### Model: `BorrowingRequest` (`requests_borrowingrequest`)
-Root requisition entity encapsulating the multi-tier checkout lifecycle.
+Root requisition header encapsulating user intent, duration, and multi-tier approval state.
 
 | Field Name | Django ORM Field Type | Null / Blank | Constraints & Options | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `id` | `models.UUIDField` | `False / False` | `primary_key=True`, `default=uuid.uuid4`, `editable=False` | Primary Key |
 | `tracking_code` | `models.CharField` | `False / False` | `max_length=32`, `unique=True`, `db_index=True` | Human-friendly tracking number (e.g. "REQ-202611-0042") |
 | `requester` | `models.ForeignKey` | `False / False` | `to='users.User'`, `on_delete=models.CASCADE`, `related_name='borrowing_requests'` | Student or faculty borrower |
-| `resource` | `models.ForeignKey` | `False / False` | `to='inventory.Resource'`, `on_delete=models.PROTECT`, `related_name='borrowing_requests'` | Physical equipment requested |
 | `purpose_type` | `models.CharField` | `False / False` | `max_length=30`, `choices=PurposeType.choices`, `default='COURSEWORK'` | Purpose category |
 | `project_title` | `models.CharField` | `False / False` | `max_length=255` | Name of coursework lab / project |
 | `project_guide` | `models.ForeignKey` | `True / True` | `to='users.User'`, `on_delete=models.SET_NULL`, `related_name='guided_requests'` | Faculty mentor / supervisor |
-| `requested_start` | `models.DateTimeField` | `False / False` | - | Borrow start datetime |
-| `requested_end` | `models.DateTimeField` | `False / False` | - | Expected return datetime |
+| `requested_start` | `models.DateTimeField` | `False / False` | `db_index=True` | Borrow start datetime |
+| `requested_end` | `models.DateTimeField` | `False / False` | `db_index=True` | Expected return datetime |
 | `status` | `models.CharField` | `False / False` | `max_length=30`, `choices=RequestStatus.choices`, `default='DRAFT'`, `db_index=True` | Current lifecycle state |
 | `cancellation_reason` | `models.TextField` | `True / True` | - | Reason if cancelled |
 | `created_at` | `models.DateTimeField` | `False / False` | `auto_now_add=True` | Submission date |
 | `updated_at` | `models.DateTimeField` | `False / False` | `auto_now=True` | Last status update |
 
-- **Purpose Choices (`PurposeType`)**:
-  - `COURSEWORK = 'COURSEWORK', 'Lab Coursework / Practical'`
-  - `FINAL_YEAR_PROJECT = 'FINAL_YEAR_PROJECT', 'Final Year Capstone Project'`
-  - `RESEARCH = 'RESEARCH', 'Faculty / Scholar Research'`
-  - `HACKATHON = 'HACKATHON', 'Department Hackathon / Competition'`
-  - `WORKSHOP = 'WORKSHOP', 'Workshop / Seminar'`
 - **Request Status Choices (`RequestStatus`)**:
   - `DRAFT = 'DRAFT', 'Draft Saved'`
   - `SUBMITTED = 'SUBMITTED', 'Submitted - Awaiting Faculty Endorsement'`
@@ -507,39 +509,42 @@ Root requisition entity encapsulating the multi-tier checkout lifecycle.
   - `RETURNED = 'RETURNED', 'Returned & Completed'`
   - `OVERDUE = 'OVERDUE', 'Return Past Due'`
   - `CANCELLED = 'CANCELLED', 'Cancelled by Requester'`
-- **State Machine Transitions**:
-  ```mermaid
-  stateDiagram-v2
-      [*] --> DRAFT : Student drafts request
-      DRAFT --> SUBMITTED : Student submits
-      SUBMITTED --> FACULTY_REJECTED : Faculty denies
-      SUBMITTED --> FACULTY_ENDORSED : Faculty endorses
-      FACULTY_ENDORSED --> DISPATCH_REJECTED : Lab in-charge denies
-      FACULTY_ENDORSED --> DISPATCHED : Lab in-charge dispatches
-      DISPATCHED --> OVERDUE : requested_end passed without return
-      DISPATCHED --> RETURNED : Asset returned & inspected
-      OVERDUE --> RETURNED : Asset returned & penalty assessed
-      DRAFT --> CANCELLED : Withdrawn by user
-      SUBMITTED --> CANCELLED : Withdrawn by user
-      FACULTY_REJECTED --> [*]
-      DISPATCH_REJECTED --> [*]
-      RETURNED --> [*]
-      CANCELLED --> [*]
-  ```
+
+---
+
+##### Model: `BorrowingRequestItem` (`requests_borrowingrequestitem`)
+Line-item model supporting multiple resources in a single borrowing request with individual tracking, quantity validation, and return condition monitoring.
+
+| Field Name | Django ORM Field Type | Null / Blank | Constraints & Options | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `id` | `models.UUIDField` | `False / False` | `primary_key=True`, `default=uuid.uuid4`, `editable=False` | Primary Key |
+| `request` | `models.ForeignKey` | `False / False` | `to='BorrowingRequest'`, `on_delete=models.CASCADE`, `related_name='items'` | Parent request header |
+| `resource` | `models.ForeignKey` | `False / False` | `to='inventory.Resource'`, `on_delete=models.PROTECT`, `related_name='request_items'` | Individual equipment asset |
+| `quantity` | `models.PositiveIntegerField` | `False / False` | `default=1` | Requested quantity |
+| `item_status` | `models.CharField` | `False / False` | `max_length=25`, `choices=RequestItemStatus.choices`, `default='PENDING'`, `db_index=True` | Item-level fulfillment state |
+| `condition_at_dispatch` | `models.CharField` | `True / True` | `max_length=20`, `choices=Condition.choices` | Inspected condition on handover |
+| `condition_at_return` | `models.CharField` | `True / True` | `max_length=20`, `choices=Condition.choices` | Inspected condition on return |
+| `remarks` | `models.TextField` | `True / True` | - | Specific notes / serial verification |
+
+- **Item Status Choices (`RequestItemStatus`)**:
+  - `PENDING = 'PENDING', 'Pending Approval'`
+  - `APPROVED = 'APPROVED', 'Approved by Staff'`
+  - `DISPATCHED = 'DISPATCHED', 'Physically Handed Over'`
+  - `RETURNED = 'RETURNED', 'Returned in Acceptable Condition'`
+  - `DAMAGED = 'DAMAGED', 'Returned Damaged / Needs Repair'`
+  - `REJECTED = 'REJECTED', 'Declined / Unavailable'`
 - **Constraints & Indexes**:
-  - `UniqueConstraint(fields=['tracking_code'], name='unique_request_tracking_code')`
-  - `Index(fields=['requester', 'status'], name='idx_req_requester_status')`
-  - `Index(fields=['resource', 'status'], name='idx_req_resource_status')`
+  - `UniqueConstraint(fields=['request', 'resource'], name='unique_request_resource_item')`
+  - `Index(fields=['request', 'item_status'], name='idx_req_item_status')`
 - **Validation Rules**:
-  - If `requester.role == 'STUDENT'`, `project_guide` is required and must have `role == 'FACULTY'`.
-  - If `requester.role == 'FACULTY'`, auto-transitions directly from `SUBMITTED` $\rightarrow$ `FACULTY_ENDORSED` (self-endorsed).
-  - `requested_end` must be strictly after `requested_start`.
-  - Duration cannot exceed maximum borrowing threshold (e.g. 14 calendar days for students).
+  - For serialized durable `Resource`, `quantity` must strictly equal `1`.
+  - A resource cannot be requested if its status is `IN_MAINTENANCE` or `DECOMMISSIONED`.
+  - In a single request, items cannot be duplicated (enforced by `unique_request_resource_item`).
 
 ---
 
 ##### Model: `FacultyEndorsement` (`requests_facultyendorsement`)
-Records the academic evaluation and approval/rejection by the project supervisor.
+Records academic supervisor evaluation and remarks.
 
 | Field Name | Django ORM Field Type | Null / Blank | Constraints & Options | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -551,9 +556,9 @@ Records the academic evaluation and approval/rejection by the project supervisor
 | `decision_date` | `models.DateTimeField` | `False / False` | `auto_now_add=True` | Timestamp of decision |
 
 - **Validation Rules**:
-  - `endorsed_by` must match `request.project_guide` (or be a department `ADMIN`).
-  - When saved with `ENDORSED`, updates `request.status` to `FACULTY_ENDORSED`.
-  - When saved with `REJECTED`, updates `request.status` to `FACULTY_REJECTED`.
+  - `endorsed_by` must match `request.project_guide` (or department `ADMIN`).
+  - When saved with `ENDORSED`, atomically updates `request.status` to `FACULTY_ENDORSED`.
+  - When saved with `REJECTED`, atomically updates `request.status` to `FACULTY_REJECTED`.
 
 ---
 
@@ -566,14 +571,13 @@ Physical custody transfer from lab technician/in-charge to student/faculty.
 | `request` | `models.OneToOneField` | `False / False` | `to='BorrowingRequest'`, `on_delete=models.CASCADE`, `related_name='dispatch_record'` | Associated request (1:1) |
 | `dispatched_by` | `models.ForeignKey` | `False / False` | `to='users.User'`, `on_delete=models.PROTECT`, `related_name='dispatches_performed'` | Staff issuing item |
 | `dispatched_at` | `models.DateTimeField` | `False / False` | `auto_now_add=True` | Physical checkout timestamp |
-| `initial_condition` | `models.CharField` | `False / False` | `max_length=20`, `choices=Condition.choices`, `default='GOOD'` | Condition verified at dispatch |
 | `handover_notes` | `models.TextField` | `True / True` | - | Accessories included (probes, cables, power supply) |
 | `borrower_acknowledged` | `models.BooleanField` | `False / False` | `default=True` | Physical sign-off receipt verified |
 
-- **Validation Rules**:
-  - `dispatched_by` must hold role `LAB_INCHARGE` or `ADMIN`.
+- **Transactional State Transition (`select_for_update`)**:
   - Updates `request.status` to `DISPATCHED`.
-  - Updates `request.resource.status` to `ISSUED`.
+  - For all items in `request.items.all()`, updates `item.item_status = 'DISPATCHED'`.
+  - For each linked `Resource`, updates `resource.status = 'ISSUED'`.
 
 ---
 
@@ -586,24 +590,25 @@ Physical custody check-in, condition audit, and damages assessment upon return.
 | `request` | `models.OneToOneField` | `False / False` | `to='BorrowingRequest'`, `on_delete=models.CASCADE`, `related_name='return_record'` | Associated request (1:1) |
 | `received_by` | `models.ForeignKey` | `False / False` | `to='users.User'`, `on_delete=models.PROTECT`, `related_name='returns_processed'` | Staff accepting return |
 | `returned_at` | `models.DateTimeField` | `False / False` | `auto_now_add=True` | Physical check-in timestamp |
-| `return_condition` | `models.CharField` | `False / False` | `max_length=20`, `choices=Condition.choices` | Inspected condition |
 | `damages_noted` | `models.TextField` | `True / True` | - | Description of any missing parts or breakage |
 | `is_late` | `models.BooleanField` | `False / False` | `default=False` | True if returned past `requested_end` |
 | `overdue_days` | `models.PositiveIntegerField` | `False / False` | `default=0` | Count of overdue days |
 | `penalty_amount` | `models.DecimalField` | `False / False` | `max_digits=8`, `decimal_places=2`, `default=0.00` | Late fine or repair assessment |
 | `auto_maintenance_ticket_created` | `models.BooleanField` | `False / False` | `default=False` | Flag indicating repair ticket opened |
 
-- **Validation & Automated Business Rules**:
-  - `received_by` must hold role `LAB_INCHARGE` or `ADMIN`.
-  - Compares `returned_at` with `request.requested_end`: if `returned_at > request.requested_end`, sets `is_late=True` and calculates `overdue_days`.
-  - Updates `request.status` to `RETURNED`.
-  - If `return_condition == 'DAMAGED'`, automatically:
-    1. Sets `request.resource.status = 'IN_MAINTENANCE'`.
-    2. Creates an associated `MaintenanceTicket` with `severity='HIGH'`, linking `damages_noted`.
-    3. Sets `auto_maintenance_ticket_created = True`.
-  - If `return_condition in ['EXCELLENT', 'GOOD', 'FAIR']`:
-    1. Sets `request.resource.status = 'AVAILABLE'`.
-    2. Updates `request.resource.condition = return_condition`.
+- **Transactional State Transition (`select_for_update`)**:
+  - Evaluates `is_late = returned_at > request.requested_end`.
+  - If late, calculates `overdue_days = ceil((returned_at - request.requested_end).total_seconds() / 86400)`.
+  - Updates `request.status = 'RETURNED'`.
+  - For each `BorrowingRequestItem`:
+    - If `condition_at_return == 'DAMAGED'`:
+      - `item.item_status = 'DAMAGED'`.
+      - `resource.status = 'IN_MAINTENANCE'`.
+      - Creates a `MaintenanceTicket` linking `resource` and `damages_noted`.
+    - Else:
+      - `item.item_status = 'RETURNED'`.
+      - `resource.status = 'AVAILABLE'`.
+      - `resource.condition = item.condition_at_return`.
 
 ---
 
@@ -618,7 +623,7 @@ Breakdown and repair incident management for individual equipment assets.
 | `ticket_number` | `models.CharField` | `False / False` | `max_length=32`, `unique=True`, `db_index=True` | Ticket code (e.g., "MNT-202611-0015") |
 | `resource` | `models.ForeignKey` | `False / False` | `to='inventory.Resource'`, `on_delete=models.CASCADE`, `related_name='maintenance_tickets'` | Defective asset |
 | `reported_by` | `models.ForeignKey` | `True / True` | `to='users.User'`, `on_delete=models.SET_NULL`, `related_name='tickets_reported'` | Student, faculty, or technician |
-| `origin_return_record` | `models.OneToOneField` | `True / True` | `to='requests.ReturnRecord'`, `on_delete=models.SET_NULL`, `related_name='maintenance_ticket'` | Originating return if damaged |
+| `origin_return_record` | `models.ForeignKey` | `True / True` | `to='requests.ReturnRecord'`, `on_delete=models.SET_NULL`, `related_name='maintenance_tickets'` | Originating return if damaged |
 | `title` | `models.CharField` | `False / False` | `max_length=200` | Brief fault summary |
 | `description` | `models.TextField` | `False / False` | - | Detailed fault symptoms & diagnostics |
 | `severity` | `models.CharField` | `False / False` | `max_length=20`, `choices=Severity.choices`, `default='MEDIUM'`, `db_index=True` | Defect severity level |
@@ -656,7 +661,7 @@ Itemized line-item log of labor, parts replaced, vendor costs, and sign-offs for
 | :--- | :--- | :--- | :--- | :--- |
 | `id` | `models.UUIDField` | `False / False` | `primary_key=True`, `default=uuid.uuid4`, `editable=False` | Primary Key |
 | `ticket` | `models.ForeignKey` | `False / False` | `to='MaintenanceTicket'`, `on_delete=models.CASCADE`, `related_name='repair_history'` | Parent maintenance ticket |
-| `action_taken` | `models.CharField` | `False / False` | `max_length=255` | Repair action (e.g., "Replaced electrolytic capacitors") |
+| `action_taken` | `models.CharField` | `False / False` | `max_length=255` | Repair action (e.g., "Replaced power supply capacitors") |
 | `parts_replaced` | `models.TextField` | `True / True` | - | Part numbers and components fitted |
 | `repair_type` | `models.CharField` | `False / False` | `max_length=30`, `choices=RepairType.choices`, `default='INTERNAL'` | Repair source |
 | `technician_name` | `models.CharField` | `False / False` | `max_length=150` | Technician or external agency name |
@@ -668,20 +673,16 @@ Itemized line-item log of labor, parts replaced, vendor costs, and sign-offs for
 | `post_repair_condition` | `models.CharField` | `False / False` | `max_length=20`, `choices=Condition.choices`, `default='GOOD'` | Condition post-test |
 | `verified_by` | `models.ForeignKey` | `False / False` | `to='users.User'`, `on_delete=models.PROTECT`, `related_name='repairs_verified'` | Lab In-Charge who tested apparatus |
 
-- **Repair Type Choices (`RepairType`)**:
-  - `INTERNAL = 'INTERNAL', 'Internal Department Technician'`
-  - `VENDOR = 'VENDOR', 'Third-Party Service Vendor'`
-  - `OEM_WARRANTY = 'OEM_WARRANTY', 'Manufacturer Warranty Claim'`
 - **Validation Rules**:
-  - `total_cost` is validated to equal `labor_cost + parts_cost`.
-  - When verified, closes or progresses `MaintenanceTicket` and updates `Resource.condition`.
+  - `total_cost` must equal `labor_cost + parts_cost`.
+  - When verified, closes `MaintenanceTicket` and updates `Resource.condition`.
 
 ---
 
 #### 3.6 Module: `apps.core` (Audit Logging)
 
 ##### Model: `AuditLog` (`core_auditlog`)
-Append-only tamper-evident audit ledger capturing sensitive transactions and custody state mutations.
+Append-only, tamper-evident audit ledger capturing sensitive transactions and custody state mutations.
 
 | Field Name | Django ORM Field Type | Null / Blank | Constraints & Options | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -704,24 +705,106 @@ Append-only tamper-evident audit ledger capturing sensitive transactions and cus
   - `RETURN = 'RETURN', 'Equipment Returned'`
   - `DEFECT_LOGGED = 'DEFECT_LOGGED', 'Maintenance Defect Reported'`
   - `LOGIN = 'LOGIN', 'User Logged In'`
+- **Immutability Enforcement Safeguards**:
+  1. **Application-Level Safeguards**:
+     - Model overrides:
+       ```python
+       def save(self, *args, **kwargs):
+           if not self._state.adding:
+               raise PermissionDenied("AuditLog entries are immutable and cannot be updated.")
+           super().save(*args, **kwargs)
+
+       def delete(self, *args, **kwargs):
+           raise PermissionDenied("AuditLog entries cannot be deleted.")
+       ```
+     - Admin permission lock:
+       ```python
+       class AuditLogAdmin(admin.ModelAdmin):
+           def has_add_permission(self, request): return False
+           def has_change_permission(self, request, obj=None): return False
+           def has_delete_permission(self, request, obj=None): return False
+       ```
+  2. **Database-Level Safeguards (PostgreSQL Rules / Triggers)**:
+     ```sql
+     CREATE OR REPLACE FUNCTION prevent_auditlog_tampering()
+     RETURNS TRIGGER AS $$
+     BEGIN
+         RAISE EXCEPTION 'AuditLog entries are strictly append-only. Modification or deletion is forbidden.';
+     END;
+     $$ LANGUAGE plpgsql;
+
+     CREATE TRIGGER trg_protect_auditlog
+     BEFORE UPDATE OR DELETE ON core_auditlog
+     FOR EACH ROW EXECUTE FUNCTION prevent_auditlog_tampering();
+     ```
 - **Constraints & Indexes**:
   - `Index(fields=['target_model', 'target_object_id'], name='idx_audit_target')`
   - `Index(fields=['actor', 'timestamp'], name='idx_audit_actor_time')`
 
 ---
 
-### 4. Database Integrity, PostgreSQL Features & Indexes Summary
+### 4. Overdue Detection Management Command & Scheduling
 
-1. **Primary Keys**:
-   - All models use PostgreSQL-native `UUIDField` with `default=uuid.uuid4` to prevent sequential enumeration attacks and ease distributed data replication.
-2. **Foreign Key Integrity**:
-   - High-value transactional references use `on_delete=models.PROTECT` (e.g., cannot delete a `Resource` that has active borrow requests or maintenance records; cannot delete a `User` who disbursed stock).
-   - Structural cascades are restricted to logical child entities (`LabReservation` under `Laboratory`, `FacultyEndorsement` under `BorrowingRequest`).
-3. **JSONB Support**:
-   - `Resource.specifications` and `AuditLog.changes` utilize PostgreSQL binary JSON (`JSONB`), supporting arbitrary key-value indexing and flexible device attributes without altering table schemas.
-4. **Concurrency Handling**:
-   - Stock deductions on `ConsumableItem` and resource state locking on `BorrowingRequest` execution employ Django `select_for_update()` inside atomic transactions to eliminate race conditions.
-5. **Double-Booking Prevention**:
-   - `LabReservation` time slots are protected through overlapping datetime validation:
-     $$\text{Conflict}: (\text{NewStart} < \text{ExistingEnd}) \land (\text{NewEnd} > \text{ExistingStart})$$
-     enforced both in Django model `clean()` and via database unique constraint indexes.
+#### Command: `python manage.py check_overdue_requests`
+Located at `apps/requests/management/commands/check_overdue_requests.py`.
+
+- **Execution Logic**:
+  1. Opens a `transaction.atomic()` block.
+  2. Queries all `BorrowingRequest` records where:
+     ```python
+     BorrowingRequest.objects.select_for_update().filter(
+         status=RequestStatus.DISPATCHED,
+         requested_end__lt=timezone.now()
+     )
+     ```
+  3. Transitions each matching request to `status = RequestStatus.OVERDUE`.
+  4. Creates an entry in `AuditLog` indicating auto-transition to `OVERDUE`.
+  5. Emits system notifications / email alerts to the borrower and lab in-charge.
+- **Scheduling**:
+  - Run via Linux `cron` on the host environment:
+    ```bash
+    */15 * * * * /home/thanushree/projects/department-resource-lab-management-system/.venv/bin/python /home/thanushree/projects/department-resource-lab-management-system/manage.py check_overdue_requests >> /var/log/drlms_cron.log 2>&1
+    ```
+
+---
+
+### 5. Transaction Safety & State Consistency Matrix
+
+All state mutations must occur inside `transaction.atomic()` blocks using `select_for_update()` row-level locks on the target `Resource` and `BorrowingRequest` objects:
+
+| Workflow Event | Request Status | Request Item Status | Resource Status | DB Locking & Rollback Guarantees |
+| :--- | :--- | :--- | :--- | :--- |
+| **Request Creation** | `DRAFT` / `SUBMITTED` | `PENDING` | `AVAILABLE` | Validates resource is currently available; no lock acquired yet. |
+| **Faculty Endorsement** | `FACULTY_ENDORSED` | `PENDING` | `AVAILABLE` | Validates faculty role matches `project_guide`. |
+| **Equipment Dispatch** | `DISPATCHED` | `DISPATCHED` | `ISSUED` | `select_for_update()` on `Resource`. Fails and rolls back if resource was checked out concurrently. |
+| **Clean Return** | `RETURNED` | `RETURNED` | `AVAILABLE` | `select_for_update()` on `Resource`. Updates `resource.condition = return_condition`. |
+| **Damaged Return** | `RETURNED` | `DAMAGED` | `IN_MAINTENANCE` | `select_for_update()` on `Resource`. Automatically inserts linked `MaintenanceTicket`. |
+| **Maintenance Start** | — | — | `IN_MAINTENANCE` | Verified by technician; defect severity and diagnostics recorded. |
+| **Repair Resolution** | — | — | `AVAILABLE` | Closed by In-Charge; logs `RepairHistory` total cost and test sign-off. |
+| **Decommissioning** | — | — | `DECOMMISSIONED` | Set if unrepairable. Asset permanently excluded from borrowing catalog. |
+
+---
+
+### 6. Relational Integrity, Foreign Keys & Deletion Policy Summary
+
+| Model | Relationship | Target Model | On Delete Policy | Rationale |
+| :--- | :--- | :--- | :--- | :--- |
+| `User` | `department` | `Department` | `SET_NULL` | Department restructuring preserves user accounts. |
+| `Department` | `hod` | `User` | `SET_NULL` | Removing user as HOD preserves department entity. |
+| `Laboratory` | `department` | `Department` | `CASCADE` | Laboratories belong strictly to their parent department. |
+| `Laboratory` | `in_charge` | `User` | `SET_NULL` | Staff departure does not delete the physical laboratory. |
+| `LabReservation` | `laboratory` | `Laboratory` | `CASCADE` | Removing a lab purges its historical reservation slots. |
+| `LabReservation` | `requested_by` | `User` | `CASCADE` | Student reservation tied to account. |
+| `Resource` | `category` | `ResourceCategory` | `PROTECT` | Cannot delete category while assets are assigned to it. |
+| `Resource` | `laboratory` | `Laboratory` | `PROTECT` | Cannot delete a lab with active physical inventory. |
+| `ConsumableItem`| `laboratory` | `Laboratory` | `PROTECT` | Protects inventory custody. |
+| `ConsumableDisb.`| `consumable` | `ConsumableItem` | `CASCADE` | Stock item removal cascades to disbursement logs. |
+| `BorrowingRequest`| `requester` | `User` | `CASCADE` | Request history owned by user. |
+| `BorrowingReqItem`| `request` | `BorrowingRequest` | `CASCADE` | Line items belong strictly to the parent request header. |
+| `BorrowingReqItem`| `resource` | `Resource` | `PROTECT` | Cannot delete physical equipment referenced in borrowing history. |
+| `FacultyEndorse.` | `request` | `BorrowingRequest` | `CASCADE` | Endorsement is a 1:1 component of the request lifecycle. |
+| `DispatchRecord` | `request` | `BorrowingRequest` | `CASCADE` | Dispatch record is a 1:1 component of the request lifecycle. |
+| `ReturnRecord` | `request` | `BorrowingRequest` | `CASCADE` | Return record is a 1:1 component of the request lifecycle. |
+| `MaintenanceTicket`| `resource` | `Resource` | `CASCADE` | Maintenance tickets track specific asset history. |
+| `RepairHistory` | `ticket` | `MaintenanceTicket`| `CASCADE` | Repair line items belong to parent ticket. |
+| `AuditLog` | `actor` | `User` | `SET_NULL` | User account removal retains audit trail with null actor. |
