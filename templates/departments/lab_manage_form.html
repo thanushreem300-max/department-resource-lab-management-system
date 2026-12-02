@@ -1,0 +1,32 @@
+{% extends 'base.html' %}
+{% load crispy_forms_tags %}
+
+{% block title %}Manage {{ object.code }} | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <div class="drlms-card">
+            <div class="px-4 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+                <div>
+                    <h5 class="fw-bold text-navy mb-0"><i class="bi bi-sliders me-2 text-cyan-dark"></i>Manage {{ object.name }} ({{ object.code }})</h5>
+                    <small class="text-muted">{{ object.department.name }} &bull; {{ object.building }}, Room {{ object.room_number }}</small>
+                </div>
+                <a href="{% url 'departments:managed_labs' %}" class="btn btn-sm btn-outline-secondary">Back</a>
+            </div>
+            <div class="p-4">
+                <form method="post" novalidate>
+                    {% csrf_token %}
+                    {{ form|crispy }}
+                    <div class="d-flex gap-2 mt-3">
+                        <button type="submit" class="btn drlms-btn-navy fw-semibold">
+                            <i class="bi bi-save me-1"></i>Update Laboratory
+                        </button>
+                        <a href="{% url 'departments:managed_labs' %}" class="btn btn-outline-secondary">Cancel</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

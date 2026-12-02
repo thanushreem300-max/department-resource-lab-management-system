@@ -1,17 +1,28 @@
 import uuid
-from django.contrib.auth.models import AbstractUser
+from django.contrib.auth.models import AbstractUser, UserManager
 from django.core.validators import RegexValidator
 from django.db import models
+
+
+class DRLMSUserManager(UserManager):
+    """Custom manager ensuring CLI-created superusers default to ADMIN without forced reset."""
+
+    def create_superuser(self, username, email=None, password=None, **extra_fields):
+        extra_fields.setdefault('role', User.Role.ADMIN)
+        extra_fields.setdefault('must_change_password', False)
+        return super().create_superuser(username, email=email, password=password, **extra_fields)
 
 
 class User(AbstractUser):
     REQUIRED_FIELDS = ['email', 'university_id']
 
+    objects = DRLMSUserManager()
+
     class Role(models.TextChoices):
         STUDENT = 'STUDENT', 'Student / Research Scholar'
         FACULTY = 'FACULTY', 'Faculty Member'
         LAB_INCHARGE = 'LAB_INCHARGE', 'Lab Technician / In-Charge'
-        ADMIN = 'ADMIN', 'Department Administrator / HOD'
+        ADMIN = 'ADMIN', 'Department Administrator'
 
     id = models.UUIDField(
         primary_key=True,
@@ -57,6 +68,11 @@ class User(AbstractUser):
         related_name='members',
         verbose_name="Academic Department"
     )
+    must_change_password = models.BooleanField(
+        default=True,
+        verbose_name="Require Password Change on Login",
+        help_text="If enabled, the user must update their password on first/next login."
+    )
 
     class Meta:
         db_table = 'users_user'
@@ -82,6 +98,8 @@ class User(AbstractUser):
         # Auto-grant staff status for administrative and lab in-charge roles
         elif self.role in [self.Role.ADMIN, self.Role.LAB_INCHARGE]:
             self.is_staff = True
+        else:
+            self.is_staff = False
         super().save(*args, **kwargs)
 
     @property

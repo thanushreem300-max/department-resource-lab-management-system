@@ -1,0 +1,98 @@
+{% extends 'base.html' %}
+
+{% block title %}User Management | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">User Directory</h2>
+        <p class="text-muted small mb-0">Manage department students, faculty, lab in-charges, and administrators.</p>
+    </div>
+    <a href="{% url 'users:user_create' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <i class="bi bi-person-plus me-1"></i>Provision New User
+    </a>
+</div>
+
+<div class="drlms-card p-3 mb-4">
+    <form method="get" class="row g-2 align-items-end">
+        <div class="col-md-6">
+            <label for="searchQuery" class="form-label small fw-semibold text-muted">Search USN, Name, Email</label>
+            <input type="text" id="searchQuery" name="q" value="{{ search_query }}" class="form-control" placeholder="Search by College USN, username, name, or email...">
+        </div>
+        <div class="col-md-4">
+            <label for="roleFilter" class="form-label small fw-semibold text-muted">Filter by Role</label>
+            <select id="roleFilter" name="role" class="form-select">
+                <option value="">All Roles</option>
+                {% for value, label in role_choices %}
+                    <option value="{{ value }}" {% if selected_role == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <button type="submit" class="btn drlms-btn-navy w-100 fw-semibold">Filter</button>
+        </div>
+    </form>
+</div>
+
+<div class="drlms-card">
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>USN / ID</th>
+                    <th>Name</th>
+                    <th>Email</th>
+                    <th>Role</th>
+                    <th>Department</th>
+                    <th>Status</th>
+                    <th class="text-end">Action</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for account in users_list %}
+                    <tr>
+                        <td class="fw-semibold text-navy">{{ account.university_id }}</td>
+                        <td>{{ account.get_full_name|default:account.username }}</td>
+                        <td class="text-muted small">{{ account.email }}</td>
+                        <td><span class="badge drlms-navy-badge">{{ account.get_role_display }}</span></td>
+                        <td>{{ account.department.code|default:"&mdash;" }}</td>
+                        <td>
+                            {% if account.is_active %}
+                                <span class="badge bg-success badge-status">Active</span>
+                            {% else %}
+                                <span class="badge bg-danger badge-status">Inactive</span>
+                            {% endif %}
+                            {% if account.must_change_password %}
+                                <span class="badge bg-warning text-dark badge-status">Reset Pending</span>
+                            {% endif %}
+                        </td>
+                        <td class="text-end">
+                            <a href="{% url 'users:user_edit' account.pk %}" class="btn btn-sm btn-outline-dark">
+                                <i class="bi bi-pencil-square me-1"></i>Edit
+                            </a>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="7" class="text-center text-muted py-4 small">No matching users found.</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{% if is_paginated %}
+    <nav class="mt-3" aria-label="User list pagination">
+        <ul class="pagination justify-content-center">
+            {% if page_obj.has_previous %}
+                <li class="page-item"><a class="page-link" href="?page={{ page_obj.previous_page_number }}&q={{ search_query }}&role={{ selected_role }}">Previous</a></li>
+            {% endif %}
+            <li class="page-item disabled"><span class="page-link">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span></li>
+            {% if page_obj.has_next %}
+                <li class="page-item"><a class="page-link" href="?page={{ page_obj.next_page_number }}&q={{ search_query }}&role={{ selected_role }}">Next</a></li>
+            {% endif %}
+        </ul>
+    </nav>
+{% endif %}
+{% endblock %}

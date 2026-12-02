@@ -1,0 +1,141 @@
+{% extends 'base.html' %}
+
+{% block title %}Lab In-Charge Dashboard | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Lab In-Charge Console</h2>
+        <p class="text-muted small mb-0">
+            {{ user.get_full_name|default:user.username }}
+            &bull; Staff ID: <strong class="text-navy">{{ user.university_id }}</strong>
+            &bull; {% if user.department %}{{ user.department.name }}{% else %}Dept. of Artificial Intelligence &amp; Machine Learning{% endif %}
+        </p>
+    </div>
+    <a href="{% url 'departments:managed_labs' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <i class="bi bi-building-gear me-1"></i>Manage Assigned Labs
+    </a>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-sm-6 col-xl-3">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Assigned Labs</span>
+                <i class="bi bi-building text-cyan-dark fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ managed_labs_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Lab Assets</span>
+                <i class="bi bi-cpu text-navy fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ available_lab_resources_count }} / {{ lab_resources_count }}</div>
+            <small class="text-muted">Available / Total</small>
+        </div>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Low Stock Alerts</span>
+                <i class="bi bi-exclamation-diamond text-warning fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ low_stock_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Open Maintenance</span>
+                <i class="bi bi-wrench-adjustable text-danger fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ open_tickets_count }}</div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-6">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-building-check me-2 text-cyan-dark"></i>My Assigned Laboratories</h6>
+                <a href="{% url 'departments:managed_labs' %}" class="btn btn-sm btn-outline-secondary">View All</a>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th>Code</th>
+                            <th>Laboratory</th>
+                            <th>Capacity</th>
+                            <th>Status</th>
+                            <th class="text-end">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for lab in managed_labs %}
+                            <tr>
+                                <td class="fw-semibold text-navy">{{ lab.code }}</td>
+                                <td>{{ lab.name }}</td>
+                                <td>{{ lab.seating_capacity }}</td>
+                                <td>
+                                    {% if lab.is_active %}
+                                        <span class="badge bg-success badge-status">Active</span>
+                                    {% else %}
+                                        <span class="badge bg-secondary badge-status">Inactive</span>
+                                    {% endif %}
+                                </td>
+                                <td class="text-end">
+                                    <a href="{% url 'departments:manage_lab' lab.pk %}" class="btn btn-sm btn-outline-dark">Manage</a>
+                                </td>
+                            </tr>
+                        {% empty %}
+                            <tr>
+                                <td colspan="5" class="text-center text-muted py-4 small">No laboratories assigned to your account yet.</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-6">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-calendar2-week me-2 text-cyan-dark"></i>Pending Lab Reservations</h6>
+                <span class="badge bg-light text-dark border">{{ pending_reservations_count }}</span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th>Lab</th>
+                            <th>Title</th>
+                            <th>Requester</th>
+                            <th>Slot</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for res in pending_reservations %}
+                            <tr>
+                                <td class="fw-semibold text-navy">{{ res.laboratory.code }}</td>
+                                <td>{{ res.title }}</td>
+                                <td class="small">{{ res.requested_by.university_id }}</td>
+                                <td class="small text-muted">{{ res.reservation_date }} {{ res.start_time|time:"H:i" }}</td>
+                            </tr>
+                        {% empty %}
+                            <tr>
+                                <td colspan="4" class="text-center text-muted py-4 small">No pending lab reservations for your assigned laboratories.</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

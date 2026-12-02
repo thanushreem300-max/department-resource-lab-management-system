@@ -1,0 +1,127 @@
+{% extends 'base.html' %}
+
+{% block title %}Admin Dashboard | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Administrator Command Center</h2>
+        <p class="text-muted small mb-0">
+            {{ user.get_full_name|default:user.username }}
+            &bull; ID: <strong class="text-navy">{{ user.university_id }}</strong>
+            &bull; {{ portal_department.name|default:"Dept. of Artificial Intelligence & Machine Learning" }}
+        </p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{% url 'users:user_create' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-person-plus me-1"></i>Provision User
+        </a>
+        <a href="{% url 'departments:department_overview' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-diagram-3 me-1"></i>Departments &amp; Labs
+        </a>
+        <a href="{% url 'admin:index' %}" target="_blank" rel="noopener" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-shield-lock me-1"></i>Django Admin
+        </a>
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Users</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_users_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Departments</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_departments_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Laboratories</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_labs_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Assets</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_resources_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Pending Req.</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ pending_requests_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Open Tickets</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ open_tickets_count }}</div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-4">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-people me-2 text-cyan-dark"></i>Role Distribution</h6>
+                <a href="{% url 'users:user_list' %}" class="btn btn-sm btn-outline-secondary">Directory</a>
+            </div>
+            <ul class="list-group list-group-flush">
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                    Students / Scholars <span class="badge drlms-navy-badge">{{ role_counts.STUDENT }}</span>
+                </li>
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                    Faculty Members <span class="badge drlms-navy-badge">{{ role_counts.FACULTY }}</span>
+                </li>
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                    Lab In-Charges <span class="badge drlms-navy-badge">{{ role_counts.LAB_INCHARGE }}</span>
+                </li>
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                    Department Administrators <span class="badge drlms-navy-badge">{{ role_counts.ADMIN }}</span>
+                </li>
+            </ul>
+        </div>
+    </div>
+
+    <div class="col-lg-8">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-journal-code me-2 text-cyan-dark"></i>Recent Security &amp; Audit Activity</h6>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th>Timestamp</th>
+                            <th>Actor</th>
+                            <th>Action</th>
+                            <th>Target</th>
+                            <th>IP</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for entry in recent_audit_logs %}
+                            <tr>
+                                <td class="small text-muted">{{ entry.timestamp|date:"d M Y H:i" }}</td>
+                                <td class="fw-semibold text-navy">{{ entry.actor.university_id|default:"System" }}</td>
+                                <td><span class="badge bg-secondary badge-status">{{ entry.get_action_display }}</span></td>
+                                <td class="small">{{ entry.target_repr }}</td>
+                                <td class="small text-muted">{{ entry.ip_address|default:"&mdash;" }}</td>
+                            </tr>
+                        {% empty %}
+                            <tr>
+                                <td colspan="5" class="text-center text-muted py-4 small">No audit events recorded yet.</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,9 +1,10 @@
+{% load static %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{% block title %}Department Resource & Lab Management System{% endblock %}</title>
+    <title>{% block title %}DRLMS | BIT AIML Department Portal{% endblock %}</title>
 
     <!-- Bootstrap 5.3.3 CSS -->
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
@@ -11,176 +12,175 @@
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
 
     <!-- Custom Project Stylesheet -->
-    <link rel="stylesheet" href="{% block stylesheet %}{% endblock %}">
-
-    <style>
-        body {
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-            background-color: #f8f9fa;
-        }
-        main {
-            flex: 1;
-        }
-        .navbar-brand {
-            font-weight: 700;
-            letter-spacing: 0.5px;
-        }
-        .role-badge {
-            font-size: 0.8rem;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-        }
-        .footer {
-            background-color: #ffffff;
-            border-top: 1px solid #dee2e6;
-        }
-    </style>
+    <link rel="stylesheet" href="{% static 'css/style.css' %}">
     {% block extra_css %}{% endblock %}
 </head>
-<body>
-    <!-- Top Navigation Bar -->
-    <nav class="navbar navbar-expand-lg navbar-dark bg-dark sticky-top shadow-sm">
-        <div class="container-fluid px-4">
-            <a class="navbar-brand d-flex align-items-center" href="/">
-                <i class="bi bi-cpu me-2 text-primary fs-4"></i>
-                <span>DRLMS</span>
-            </a>
-            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarMain" aria-controls="navbarMain" aria-expanded="false" aria-label="Toggle navigation">
-                <span class="navbar-toggler-style"></span>
-                <i class="bi bi-list"></i>
-            </button>
-
-            <div class="collapse navbar-collapse" id="navbarMain">
-                <ul class="navbar-nav me-auto mb-2 mb-lg-0">
-                    {% if user.is_authenticated %}
-                        <li class="nav-item">
-                            <a class="nav-link active" href="/"><i class="bi bi-speedometer2 me-1"></i> Dashboard</a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link" href="/inventory/"><i class="bi bi-box-seam me-1"></i> Catalog & Inventory</a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link" href="/requests/"><i class="bi bi-arrow-left-right me-1"></i> Requests</a>
-                        </li>
-                        <li class="nav-item">
-                            <a class="nav-link" href="/departments/reservations/"><i class="bi bi-calendar-event me-1"></i> Lab Bookings</a>
-                        </li>
-                        {% if user.is_staff or user.role == 'LAB_INCHARGE' or user.role == 'ADMIN' %}
-                            <li class="nav-item">
-                                <a class="nav-link" href="/maintenance/"><i class="bi bi-tools me-1"></i> Maintenance</a>
-                            </li>
-                        {% endif %}
-                    {% endif %}
-                </ul>
-
-                <ul class="navbar-nav ms-auto align-items-lg-center">
-                    {% if user.is_authenticated %}
-                        <li class="nav-item me-3 text-white-50">
-                            <span class="badge bg-primary role-badge me-2">{{ user.get_role_display }}</span>
-                            <span class="fw-semibold text-white">{{ user.get_full_name|default:user.username }}</span>
-                        </li>
-                        {% if user.is_staff %}
-                            <li class="nav-item me-2">
-                                <a class="btn btn-sm btn-outline-light" href="/admin/" target="_blank">
-                                    <i class="bi bi-shield-lock me-1"></i> Admin Panel
-                                </a>
-                            </li>
-                        {% endif %}
-                        <li class="nav-item">
-                            <form method="post" action="{% url 'admin:logout' %}" class="d-inline">
-                                {% csrf_token %}
-                                <button type="submit" class="btn btn-sm btn-outline-danger">
-                                    <i class="bi bi-box-arrow-right me-1"></i> Logout
-                                </button>
-                            </form>
-                        </li>
-                    {% else %}
-                        <li class="nav-item">
-                            <a class="btn btn-sm btn-outline-primary text-white" href="/admin/login/">
-                                <i class="bi bi-box-arrow-in-right me-1"></i> Sign In
-                            </a>
-                        </li>
-                    {% endif %}
-                </ul>
+<body class="drlms-body">
+{% if user.is_authenticated %}
+    <div class="drlms-shell d-flex min-vh-100">
+        <!-- Deep Navy Sidebar (Permanent on lg+, Offcanvas Drawer on mobile/tablet) -->
+        <aside class="offcanvas-lg offcanvas-start drlms-sidebar text-white d-flex flex-column" tabindex="-1" id="drlmsSidebar" aria-labelledby="drlmsSidebarLabel">
+            <div class="drlms-sidebar-brand d-flex align-items-center justify-content-between px-3 py-3 border-bottom drlms-navy-border">
+                <a href="{% url 'dashboard' %}" class="text-decoration-none text-white d-flex align-items-center gap-2" id="drlmsSidebarLabel">
+                    <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center">
+                        <i class="bi bi-cpu-fill"></i>
+                    </span>
+                    <div>
+                        <div class="fw-bold lh-sm">BIT &bull; DRLMS</div>
+                        <div class="drlms-brand-sub">{{ portal_department.code|default:"AIML" }} Department</div>
+                    </div>
+                </a>
+                <button type="button" class="btn-close btn-close-white d-lg-none" data-bs-dismiss="offcanvas" data-bs-target="#drlmsSidebar" aria-label="Close navigation"></button>
             </div>
+
+            <!-- Active User Summary -->
+            <div class="px-3 py-3 border-bottom drlms-navy-border">
+                <div class="drlms-user-box p-2 px-3 rounded-2">
+                    <div class="fw-semibold text-white text-truncate">{{ user.get_full_name|default:user.username }}</div>
+                    <div class="small text-white-50">{{ user.university_id }}</div>
+                    <span class="badge drlms-cyan-badge mt-2">{{ user.get_role_display }}</span>
+                </div>
+            </div>
+
+            <!-- Navigation Links -->
+            <nav class="nav flex-column px-2 py-3 flex-grow-1 gap-1" aria-label="Portal Navigation">
+                {% if not user.must_change_password %}
+                    <div class="drlms-nav-heading px-3 pb-1">Workspace</div>
+                    <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'student_dashboard' or request.resolver_match.url_name == 'faculty_dashboard' or request.resolver_match.url_name == 'lab_incharge_dashboard' or request.resolver_match.url_name == 'admin_dashboard' %}active{% endif %}" href="{% url 'dashboard' %}">
+                        <i class="bi bi-grid-1x2-fill me-2"></i>Dashboard
+                    </a>
+
+                    {% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'departments' and request.resolver_match.url_name != 'department_overview' %}active{% endif %}" href="{% url 'departments:managed_labs' %}">
+                            <i class="bi bi-building-gear me-2"></i>{% if user.is_admin_or_hod or user.is_superuser %}All Laboratories{% else %}My Laboratories{% endif %}
+                        </a>
+                    {% endif %}
+
+                    {% if user.is_admin_or_hod or user.is_superuser %}
+                        <div class="drlms-nav-heading px-3 pt-3 pb-1">Administration</div>
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'user_list' or request.resolver_match.url_name == 'user_edit' %}active{% endif %}" href="{% url 'users:user_list' %}">
+                            <i class="bi bi-people-fill me-2"></i>User Directory
+                        </a>
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'user_create' %}active{% endif %}" href="{% url 'users:user_create' %}">
+                            <i class="bi bi-person-plus-fill me-2"></i>Provision User
+                        </a>
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'department_overview' %}active{% endif %}" href="{% url 'departments:department_overview' %}">
+                            <i class="bi bi-diagram-3-fill me-2"></i>Departments &amp; Labs
+                        </a>
+                    {% endif %}
+
+                    {% if user.is_staff %}
+                        <a class="nav-link drlms-nav-link" href="{% url 'admin:index' %}" target="_blank" rel="noopener">
+                            <i class="bi bi-shield-lock-fill me-2"></i>Django Admin
+                        </a>
+                    {% endif %}
+                {% endif %}
+
+                <div class="drlms-nav-heading px-3 pt-3 pb-1">Account</div>
+                {% if not user.must_change_password %}
+                    <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'profile' %}active{% endif %}" href="{% url 'users:profile' %}">
+                        <i class="bi bi-person-badge-fill me-2"></i>My Profile
+                    </a>
+                {% endif %}
+                <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'password_change' or request.resolver_match.url_name == 'password_change_done' %}active{% endif %}" href="{% url 'users:password_change' %}">
+                    <i class="bi bi-key-fill me-2"></i>Change Password
+                </a>
+            </nav>
+
+            <!-- Sidebar Logout -->
+            <div class="p-3 border-top drlms-navy-border">
+                <form method="post" action="{% url 'users:logout' %}">
+                    {% csrf_token %}
+                    <button type="submit" class="btn drlms-logout-btn w-100 btn-sm fw-semibold">
+                        <i class="bi bi-box-arrow-right me-2"></i>Sign Out
+                    </button>
+                </form>
+            </div>
+        </aside>
+
+        <!-- Main Workspace Column -->
+        <div class="drlms-main flex-grow-1 d-flex flex-column min-w-0">
+            <header class="drlms-topbar bg-white border-bottom px-3 px-lg-4 py-2 d-flex align-items-center justify-content-between gap-2 sticky-top">
+                <div class="d-flex align-items-center gap-2 min-w-0">
+                    <button class="btn btn-outline-secondary btn-sm d-lg-none" type="button" data-bs-toggle="offcanvas" data-bs-target="#drlmsSidebar" aria-controls="drlmsSidebar" aria-label="Open menu">
+                        <i class="bi bi-list fs-5"></i>
+                    </button>
+                    <div class="text-truncate">
+                        <span class="fw-semibold text-navy">{{ institution_short }}</span>
+                        <span class="text-muted mx-1">&bull;</span>
+                        <span class="text-muted small">{{ portal_department.name|default:"Department of Artificial Intelligence & Machine Learning" }}</span>
+                    </div>
+                </div>
+
+                <div class="d-flex align-items-center gap-2">
+                    {% if not user.must_change_password %}
+                        <a href="{% url 'users:profile' %}" class="btn btn-sm btn-light border text-nowrap d-none d-sm-inline-flex align-items-center gap-1">
+                            <i class="bi bi-person-circle text-navy"></i>
+                            <span>{{ user.university_id }}</span>
+                        </a>
+                    {% endif %}
+                    <form method="post" action="{% url 'users:logout' %}" class="d-inline">
+                        {% csrf_token %}
+                        <button type="submit" class="btn btn-sm btn-outline-dark text-nowrap">
+                            <i class="bi bi-box-arrow-right me-1"></i>Logout
+                        </button>
+                    </form>
+                </div>
+            </header>
+{% else %}
+    <!-- Unauthenticated Header -->
+    <nav class="navbar navbar-dark drlms-navy-bg border-bottom drlms-navy-border">
+        <div class="container px-3 px-lg-4 py-1">
+            <a class="navbar-brand d-flex align-items-center gap-2" href="{% url 'home' %}">
+                <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center">
+                    <i class="bi bi-cpu-fill"></i>
+                </span>
+                <div>
+                    <span class="fw-bold">BIT &bull; DRLMS</span>
+                    <span class="d-none d-sm-inline text-white-50 small ms-2">{{ portal_department.code|default:"AIML" }} Department Portal</span>
+                </div>
+            </a>
+            <a class="btn btn-sm drlms-btn-cyan fw-semibold" href="{% url 'users:login' %}">
+                <i class="bi bi-box-arrow-in-right me-1"></i>Sign In
+            </a>
         </div>
     </nav>
+{% endif %}
 
-    <!-- Flash Messages Container -->
-    <div class="container mt-3">
-        {% if messages %}
-            {% for message in messages %}
-                <div class="alert alert-{% if message.tags == 'error' %}danger{% else %}{{ message.tags|default:'info' }}{% endif %} alert-dismissible fade show shadow-sm" role="alert">
-                    {% if message.tags == 'success' %}<i class="bi bi-check-circle-fill me-2"></i>{% endif %}
-                    {% if message.tags == 'error' %}<i class="bi bi-exclamation-triangle-fill me-2"></i>{% endif %}
-                    {% if message.tags == 'warning' %}<i class="bi bi-exclamation-circle-fill me-2"></i>{% endif %}
-                    {{ message }}
-                    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-                </div>
-            {% endfor %}
-        {% endif %}
-    </div>
-
-    <!-- Main Content Area -->
-    <main class="container my-4">
-        {% block content %}
-        <div class="p-5 mb-4 bg-white rounded-3 shadow-sm border">
-            <div class="container-fluid py-3">
-                <h1 class="display-6 fw-bold text-dark"><i class="bi bi-building-gear text-primary me-2"></i>Department Resource & Lab Management System</h1>
-                <p class="col-md-10 fs-5 text-muted">
-                    Welcome to the DRLMS portal. Manage physical laboratory resources, track serialized equipment custody, submit faculty-supervised borrow requests, schedule lab rooms, and log equipment maintenance.
-                </p>
-                <hr class="my-4">
-                <div class="row g-3">
-                    <div class="col-md-3">
-                        <div class="card border-0 shadow-sm bg-light">
-                            <div class="card-body">
-                                <h6 class="card-subtitle mb-2 text-muted"><i class="bi bi-box-seam me-1 text-primary"></i> Inventory</h6>
-                                <p class="card-text small">Browse available laboratory apparatus and instruments.</p>
-                            </div>
+            <!-- Flash Messages -->
+            <div class="{% if user.is_authenticated %}container-fluid px-3 px-lg-4 pt-3{% else %}container mt-3{% endif %}">
+                {% if messages %}
+                    {% for message in messages %}
+                        <div class="alert alert-{% if message.tags == 'error' %}danger{% else %}{{ message.tags|default:'info' }}{% endif %} alert-dismissible fade show mb-3" role="alert">
+                            {% if message.tags == 'success' %}<i class="bi bi-check-circle-fill me-2"></i>{% endif %}
+                            {% if message.tags == 'error' %}<i class="bi bi-exclamation-triangle-fill me-2"></i>{% endif %}
+                            {% if message.tags == 'warning' %}<i class="bi bi-exclamation-circle-fill me-2"></i>{% endif %}
+                            {{ message }}
+                            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
                         </div>
-                    </div>
-                    <div class="col-md-3">
-                        <div class="card border-0 shadow-sm bg-light">
-                            <div class="card-body">
-                                <h6 class="card-subtitle mb-2 text-muted"><i class="bi bi-calendar-check me-1 text-success"></i> Room Bookings</h6>
-                                <p class="card-text small">Reserve dedicated laboratory practical slots.</p>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="col-md-3">
-                        <div class="card border-0 shadow-sm bg-light">
-                            <div class="card-body">
-                                <h6 class="card-subtitle mb-2 text-muted"><i class="bi bi-check2-square me-1 text-info"></i> Approvals</h6>
-                                <p class="card-text small">Two-tier faculty endorsement and in-charge dispatch.</p>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="col-md-3">
-                        <div class="card border-0 shadow-sm bg-light">
-                            <div class="card-body">
-                                <h6 class="card-subtitle mb-2 text-muted"><i class="bi bi-tools me-1 text-warning"></i> Maintenance</h6>
-                                <p class="card-text small">Incident reports, diagnostics, and repairs.</p>
-                            </div>
-                        </div>
-                    </div>
-                </div>
+                    {% endfor %}
+                {% endif %}
             </div>
-        </div>
-        {% endblock %}
-    </main>
 
-    <!-- Footer -->
-    <footer class="footer py-3 mt-auto">
-        <div class="container text-center text-muted small">
-            <span>&copy; 2026 Department Resource & Lab Management System (DRLMS) &bull; Built with Django &amp; Bootstrap 5</span>
+            <!-- Main Content -->
+            <main class="{% if user.is_authenticated %}container-fluid px-3 px-lg-4 pb-4 pt-2{% else %}container my-4{% endif %} flex-grow-1">
+                {% block content %}{% endblock %}
+            </main>
+
+            <footer class="drlms-footer bg-white border-top py-3 px-3 px-lg-4 text-muted small mt-auto">
+                <div class="{% if user.is_authenticated %}d-flex flex-wrap justify-content-between align-items-center gap-2{% else %}container d-flex flex-wrap justify-content-between align-items-center gap-2{% endif %}">
+                    <span>&copy; 2026 {{ institution_name }} ({{ institution_short }}) &mdash; {{ portal_department.name|default:"Dept. of AIML" }}</span>
+                    <span>Department Resource &amp; Lab Management System</span>
+                </div>
+            </footer>
+{% if user.is_authenticated %}
         </div>
-    </footer>
+    </div>
+{% endif %}
 
     <!-- Bootstrap 5.3.3 JS Bundle -->
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
+    <script src="{% static 'js/main.js' %}"></script>
     {% block extra_js %}{% endblock %}
 </body>
 </html>

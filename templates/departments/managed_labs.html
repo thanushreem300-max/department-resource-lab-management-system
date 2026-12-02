@@ -1,0 +1,50 @@
+{% extends 'base.html' %}
+
+{% block title %}Managed Laboratories | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">
+            {% if user.is_admin_or_hod or user.is_superuser %}All Laboratories{% else %}My Assigned Laboratories{% endif %}
+        </h2>
+        <p class="text-muted small mb-0">Manage capacity, workstation count, safety guidelines, and operational status.</p>
+    </div>
+    <a href="{% url 'dashboard' %}" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
+    </a>
+</div>
+
+<div class="row g-3">
+    {% for lab in laboratories %}
+        <div class="col-md-6 col-lg-4">
+            <div class="drlms-card p-4 h-100 d-flex flex-column">
+                <div class="d-flex justify-content-between align-items-start mb-2">
+                    <span class="badge drlms-navy-badge">{{ lab.code }}</span>
+                    {% if lab.is_active %}
+                        <span class="badge bg-success badge-status">Operational</span>
+                    {% else %}
+                        <span class="badge bg-secondary badge-status">Inactive</span>
+                    {% endif %}
+                </div>
+                <h5 class="fw-bold text-navy mb-1">{{ lab.name }}</h5>
+                <p class="text-muted small mb-3">{{ lab.department.name }} &bull; {{ lab.building }}, Room {{ lab.room_number }}</p>
+                <ul class="list-unstyled small text-muted mb-4">
+                    <li class="mb-1"><i class="bi bi-people me-2 text-cyan-dark"></i>Seating Capacity: <strong class="text-navy">{{ lab.seating_capacity }}</strong></li>
+                    <li class="mb-1"><i class="bi bi-pc-display me-2 text-cyan-dark"></i>Workstations: <strong class="text-navy">{{ lab.total_workstations }}</strong></li>
+                    <li><i class="bi bi-person-check me-2 text-cyan-dark"></i>In-Charge: <strong class="text-navy">{% if lab.in_charge %}{{ lab.in_charge.get_full_name|default:lab.in_charge.username }}{% else %}Unassigned{% endif %}</strong></li>
+                </ul>
+                <a href="{% url 'departments:manage_lab' lab.pk %}" class="btn btn-sm drlms-btn-navy fw-semibold mt-auto">
+                    <i class="bi bi-sliders me-1"></i>Manage Laboratory
+                </a>
+            </div>
+        </div>
+    {% empty %}
+        <div class="col-12">
+            <div class="drlms-card p-4 text-center text-muted small">
+                <i class="bi bi-info-circle me-1"></i>No laboratories are currently assigned to your account.
+            </div>
+        </div>
+    {% endfor %}
+</div>
+{% endblock %}

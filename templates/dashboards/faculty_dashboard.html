@@ -1,0 +1,113 @@
+{% extends 'base.html' %}
+
+{% block title %}Faculty Dashboard | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Faculty Portal</h2>
+        <p class="text-muted small mb-0">
+            {{ user.get_full_name|default:user.username }}
+            &bull; Employee ID: <strong class="text-navy">{{ user.university_id }}</strong>
+            &bull; {% if user.department %}{{ user.department.name }}{% else %}Dept. of Artificial Intelligence &amp; Machine Learning{% endif %}
+        </p>
+    </div>
+    <div class="d-flex gap-2">
+        <a href="{% url 'users:profile' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-person-badge me-1"></i>My Profile
+        </a>
+        <a href="{% url 'users:password_change' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-key me-1"></i>Change Password
+        </a>
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-sm-6 col-lg-4">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Pending Endorsements</span>
+                <i class="bi bi-hourglass-split text-cyan-dark fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ pending_endorsements_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-lg-4">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Guided Requests</span>
+                <i class="bi bi-check2-square text-navy fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_guided_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-lg-4">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">My Lab Reservations</span>
+                <i class="bi bi-calendar-check text-navy fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ my_reservations_count }}</div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-8">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-inbox me-2 text-cyan-dark"></i>Student Endorsement Queue</h6>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th>Tracking Code</th>
+                            <th>Student</th>
+                            <th>Project Title</th>
+                            <th>Purpose</th>
+                            <th>Window</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for req in pending_endorsements %}
+                            <tr>
+                                <td class="fw-semibold text-navy">{{ req.tracking_code }}</td>
+                                <td>{{ req.requester.get_full_name|default:req.requester.username }} ({{ req.requester.university_id }})</td>
+                                <td>{{ req.project_title }}</td>
+                                <td><span class="badge bg-light text-dark border">{{ req.get_purpose_type_display }}</span></td>
+                                <td class="small text-muted">{{ req.requested_start|date:"d M" }} &ndash; {{ req.requested_end|date:"d M" }}</td>
+                            </tr>
+                        {% empty %}
+                            <tr>
+                                <td colspan="5" class="text-center text-muted py-4 small">No student borrowing requests currently awaiting your endorsement.</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-4">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-building me-2 text-cyan-dark"></i>Department Laboratories</h6>
+            </div>
+            <ul class="list-group list-group-flush">
+                {% for lab in department_labs %}
+                    <li class="list-group-item d-flex justify-content-between align-items-center">
+                        <div>
+                            <div class="fw-semibold text-navy">{{ lab.name }}</div>
+                            <small class="text-muted">{{ lab.code }} &bull; {{ lab.building }} {{ lab.room_number }}</small>
+                        </div>
+                        <span class="badge drlms-navy-badge">{{ lab.seating_capacity }} seats</span>
+                    </li>
+                {% empty %}
+                    <li class="list-group-item text-center text-muted py-4 small">No active laboratories registered for your department yet.</li>
+                {% endfor %}
+            </ul>
+        </div>
+    </div>
+</div>
+{% endblock %}

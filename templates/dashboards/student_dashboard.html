@@ -1,0 +1,133 @@
+{% extends 'base.html' %}
+
+{% block title %}Student Dashboard | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Student Portal</h2>
+        <p class="text-muted small mb-0">
+            {{ user.get_full_name|default:user.username }}
+            &bull; USN: <strong class="text-navy">{{ user.university_id }}</strong>
+            &bull; {% if user.department %}{{ user.department.name }}{% else %}Dept. of Artificial Intelligence &amp; Machine Learning{% endif %}
+        </p>
+    </div>
+    <div class="d-flex gap-2">
+        <a href="{% url 'users:profile' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-person-badge me-1"></i>My Profile
+        </a>
+        <a href="{% url 'users:password_change' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-key me-1"></i>Change Password
+        </a>
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-sm-6 col-xl-3">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Available Assets</span>
+                <i class="bi bi-box-seam text-cyan-dark fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ available_resources_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Active Requests</span>
+                <i class="bi bi-arrow-left-right text-navy fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ active_requests_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Total Requests</span>
+                <i class="bi bi-journal-text text-navy fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_requests_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Overdue Returns</span>
+                <i class="bi bi-exclamation-triangle text-danger fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ overdue_requests_count }}</div>
+        </div>
+    </div>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-7">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-clipboard-check me-2 text-cyan-dark"></i>Recent Borrowing Requests</h6>
+                <span class="badge bg-light text-dark border">{{ total_requests_count }}</span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th>Tracking Code</th>
+                            <th>Project</th>
+                            <th>Faculty Guide</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for req in recent_requests %}
+                            <tr>
+                                <td class="fw-semibold text-navy">{{ req.tracking_code }}</td>
+                                <td>{{ req.project_title }}</td>
+                                <td class="small text-muted">{% if req.project_guide %}{{ req.project_guide.get_full_name|default:req.project_guide.username }}{% else %}&mdash;{% endif %}</td>
+                                <td><span class="badge bg-secondary badge-status">{{ req.get_status_display }}</span></td>
+                            </tr>
+                        {% empty %}
+                            <tr>
+                                <td colspan="4" class="text-center text-muted py-4 small">No borrowing requests recorded for your account yet.</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-5">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-calendar-event me-2 text-cyan-dark"></i>My Lab Reservations</h6>
+                <span class="badge bg-light text-dark border">{{ reservations_count }}</span>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle mb-0">
+                    <thead>
+                        <tr>
+                            <th>Lab</th>
+                            <th>Date &amp; Slot</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for res in recent_reservations %}
+                            <tr>
+                                <td class="fw-semibold text-navy">{{ res.laboratory.code }}</td>
+                                <td class="small">{{ res.reservation_date }} ({{ res.start_time|time:"H:i" }}-{{ res.end_time|time:"H:i" }})</td>
+                                <td><span class="badge bg-info text-dark badge-status">{{ res.get_status_display }}</span></td>
+                            </tr>
+                        {% empty %}
+                            <tr>
+                                <td colspan="3" class="text-center text-muted py-4 small">No lab reservations recorded for your account yet.</td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

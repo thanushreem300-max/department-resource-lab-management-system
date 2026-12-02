@@ -1,0 +1,112 @@
+{% extends 'base.html' %}
+
+{% block title %}Sign In | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center py-3 py-md-4">
+    <div class="col-12 d-flex justify-content-center">
+        <div class="drlms-login-wrapper drlms-card overflow-hidden">
+            <div class="row g-0">
+                <!-- BIT & AIML Institutional Panel -->
+                <div class="col-md-5 drlms-login-brand-panel p-4 p-lg-5 d-flex flex-column justify-content-between">
+                    <div>
+                        <div class="d-flex align-items-center gap-2 mb-3">
+                            <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center">
+                                <i class="bi bi-cpu-fill"></i>
+                            </span>
+                            <span class="fw-bold small text-uppercase text-cyan">BIT &bull; {{ portal_department.code|default:"AIML" }}</span>
+                        </div>
+                        <h2 class="h4 fw-bold mb-2">{{ institution_name }}</h2>
+                        <div class="drlms-accent-rule mb-3"></div>
+                        <p class="small text-white-50 mb-4">
+                            {{ portal_department.name|default:"Department of Artificial Intelligence & Machine Learning" }}
+                        </p>
+
+                        {% if portal_department_labs %}
+                            <div class="small text-uppercase fw-semibold text-cyan mb-2">Department Laboratories</div>
+                            <ul class="list-unstyled small text-white-50 mb-0">
+                                {% for lab in portal_department_labs|slice:":4" %}
+                                    <li class="mb-1">
+                                        <i class="bi bi-chevron-right text-cyan me-1"></i>
+                                        <span class="text-white">{{ lab.code }}</span> &ndash; {{ lab.name }}
+                                    </li>
+                                {% endfor %}
+                            </ul>
+                        {% else %}
+                            <div class="small text-white-50">
+                                <div class="mb-2"><i class="bi bi-shield-check text-cyan me-2"></i>Role-based institutional access</div>
+                                <div class="mb-2"><i class="bi bi-building text-cyan me-2"></i>Department laboratory management</div>
+                                <div><i class="bi bi-journal-check text-cyan me-2"></i>Verified custody &amp; audit trail</div>
+                            </div>
+                        {% endif %}
+                    </div>
+
+                    <div class="pt-4 mt-4 border-top drlms-navy-border small text-white-50">
+                        Department Resource &amp; Lab Management System
+                    </div>
+                </div>
+
+                <!-- Sign In Form Panel -->
+                <div class="col-md-7 bg-white p-4 p-lg-5">
+                    <div class="mb-4">
+                        <h3 class="h4 fw-bold text-navy mb-1">Portal Sign In</h3>
+                        <p class="text-muted small mb-0">Enter your institutional College USN or Employee ID and password.</p>
+                    </div>
+
+                    {% if form.non_field_errors %}
+                        <div class="alert alert-danger py-2 small" role="alert">
+                            {% for error in form.non_field_errors %}
+                                <div><i class="bi bi-exclamation-triangle-fill me-1"></i>{{ error }}</div>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+
+                    <form method="post" novalidate>
+                        {% csrf_token %}
+                        <div class="mb-3">
+                            <label for="{{ form.university_id.id_for_label }}" class="form-label fw-semibold small text-navy">
+                                {{ form.university_id.label }}
+                            </label>
+                            <div class="input-group">
+                                <span class="input-group-text drlms-surface-muted"><i class="bi bi-person-badge text-navy"></i></span>
+                                {{ form.university_id }}
+                            </div>
+                            {% if form.university_id.errors %}
+                                <div class="text-danger small mt-1">{{ form.university_id.errors|striptags }}</div>
+                            {% endif %}
+                        </div>
+
+                        <div class="mb-4">
+                            <label for="{{ form.password.id_for_label }}" class="form-label fw-semibold small text-navy">
+                                {{ form.password.label }}
+                            </label>
+                            <div class="input-group">
+                                <span class="input-group-text drlms-surface-muted"><i class="bi bi-lock text-navy"></i></span>
+                                {{ form.password }}
+                                <button class="btn btn-outline-secondary" type="button" data-toggle-password="#{{ form.password.id_for_label }}" aria-label="Toggle password visibility">
+                                    <i class="bi bi-eye"></i>
+                                </button>
+                            </div>
+                            {% if form.password.errors %}
+                                <div class="text-danger small mt-1">{{ form.password.errors|striptags }}</div>
+                            {% endif %}
+                        </div>
+
+                        {% if next %}
+                            <input type="hidden" name="next" value="{{ next }}">
+                        {% endif %}
+
+                        <button type="submit" class="btn drlms-btn-navy w-100 py-2 fw-semibold">
+                            <i class="bi bi-box-arrow-in-right me-2"></i>Sign In to DRLMS
+                        </button>
+                    </form>
+
+                    <div class="mt-4 pt-3 border-top small text-muted">
+                        First-time users will be prompted to set a new personal password immediately after signing in.
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

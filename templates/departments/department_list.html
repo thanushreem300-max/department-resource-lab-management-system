@@ -1,0 +1,73 @@
+{% extends 'base.html' %}
+
+{% block title %}Departments &amp; Labs | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Departments &amp; Laboratories</h2>
+        <p class="text-muted small mb-0">Administrative overview of academic divisions and laboratory facilities.</p>
+    </div>
+    <a href="{% url 'admin:index' %}" target="_blank" rel="noopener" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <i class="bi bi-shield-lock me-1"></i>Open Django Admin
+    </a>
+</div>
+
+<div class="row g-4">
+    {% for dept in departments %}
+        <div class="col-12">
+            <div class="drlms-card">
+                <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <div>
+                        <span class="badge drlms-navy-badge me-2">{{ dept.code }}</span>
+                        <span class="fw-bold text-navy">{{ dept.name }}</span>
+                    </div>
+                    <span class="text-muted small">
+                        HOD: <strong class="text-navy">{% if dept.hod %}{{ dept.hod.get_full_name|default:dept.hod.username }}{% else %}Unassigned{% endif %}</strong>
+                    </span>
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>Lab Code</th>
+                                <th>Name</th>
+                                <th>Location</th>
+                                <th>In-Charge</th>
+                                <th>Capacity</th>
+                                <th>Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for lab in dept.laboratories.all %}
+                                <tr>
+                                    <td class="fw-semibold text-navy">{{ lab.code }}</td>
+                                    <td>{{ lab.name }}</td>
+                                    <td class="small text-muted">{{ lab.building }}, Room {{ lab.room_number }}</td>
+                                    <td>{% if lab.in_charge %}{{ lab.in_charge.get_full_name|default:lab.in_charge.username }}{% else %}Unassigned{% endif %}</td>
+                                    <td class="small">{{ lab.seating_capacity }} seats / {{ lab.total_workstations }} stations</td>
+                                    <td>
+                                        {% if lab.is_active %}
+                                            <span class="badge bg-success badge-status">Active</span>
+                                        {% else %}
+                                            <span class="badge bg-secondary badge-status">Inactive</span>
+                                        {% endif %}
+                                    </td>
+                                </tr>
+                            {% empty %}
+                                <tr>
+                                    <td colspan="6" class="text-center text-muted py-3 small">No laboratories registered for this department yet.</td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    {% empty %}
+        <div class="col-12">
+            <div class="drlms-card p-4 text-center text-muted small">No departments configured in the database yet.</div>
+        </div>
+    {% endfor %}
+</div>
+{% endblock %}

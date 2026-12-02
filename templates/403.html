@@ -1,0 +1,20 @@
+{% extends 'base.html' %}
+
+{% block title %}Access Denied | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center py-5">
+    <div class="col-md-8 col-lg-6">
+        <div class="drlms-card text-center p-4 p-md-5">
+            <i class="bi bi-shield-lock-fill text-danger display-4"></i>
+            <h2 class="h3 fw-bold text-navy mt-3">403 &mdash; Access Denied</h2>
+            <p class="text-muted mb-4">
+                Your current role (<strong>{{ user.get_role_display|default:'Guest' }}</strong>) does not have permission to access this page.
+            </p>
+            <a href="{% if user.is_authenticated %}{% url 'dashboard' %}{% else %}{% url 'users:login' %}{% endif %}" class="btn drlms-btn-navy fw-semibold">
+                <i class="bi bi-arrow-left me-1"></i>Return to Dashboard
+            </a>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,54 @@
+{% extends 'base.html' %}
+
+{% block title %}BIT {{ portal_department.code|default:"AIML" }} | DRLMS Portal{% endblock %}
+
+{% block content %}
+<div class="drlms-card p-4 p-md-5">
+    <div class="row align-items-center g-4">
+        <div class="col-lg-8">
+            <span class="badge drlms-navy-badge mb-2">{{ institution_name }} ({{ institution_short }})</span>
+            <h1 class="h2 fw-bold text-navy mb-2">
+                {{ portal_department.name|default:"Department of Artificial Intelligence & Machine Learning" }}
+            </h1>
+            <div class="drlms-accent-rule mb-3"></div>
+            <p class="text-muted mb-4">
+                Department Resource &amp; Lab Management System (DRLMS) for institutional laboratory administration, equipment custody, faculty-endorsed requisitions, and maintenance tracking.
+            </p>
+            <a href="{% url 'users:login' %}" class="btn drlms-btn-navy px-4 py-2 fw-semibold">
+                <i class="bi bi-box-arrow-in-right me-2"></i>Sign In with College USN
+            </a>
+        </div>
+        <div class="col-lg-4">
+            <div class="p-3 rounded-2 drlms-surface-muted border">
+                <h6 class="fw-bold text-navy mb-2">
+                    <i class="bi bi-building me-2 text-cyan-dark"></i>Department Overview
+                </h6>
+                {% if portal_department %}
+                    <p class="small text-muted mb-2">
+                        Department Code: <strong class="text-navy">{{ portal_department.code }}</strong>
+                        {% if portal_department.hod %}
+                            <br>HOD: <strong class="text-navy">{{ portal_department.hod.get_full_name|default:portal_department.hod.username }}</strong>
+                        {% endif %}
+                    </p>
+                    {% if portal_department_labs %}
+                        <div class="small fw-semibold text-navy mb-1">Active Laboratories ({{ portal_department_labs|length }}):</div>
+                        <ul class="list-unstyled small text-muted mb-0">
+                            {% for lab in portal_department_labs|slice:":5" %}
+                                <li class="py-1 border-bottom">
+                                    <span class="fw-semibold text-navy">{{ lab.code }}</span> &mdash; {{ lab.name }}
+                                </li>
+                            {% endfor %}
+                        </ul>
+                    {% else %}
+                        <p class="small text-muted mb-0">Sign in to access your role portal and department laboratories.</p>
+                    {% endif %}
+                {% else %}
+                    <p class="small text-muted mb-0">
+                        Sign in using your institutional College USN or Employee ID to access Student, Faculty, Lab In-Charge, or Administrator portals.
+                    </p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
