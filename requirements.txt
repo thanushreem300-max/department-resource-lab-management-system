@@ -1,0 +1,15 @@
+# Core Framework
+Django>=5.0,<5.2
+
+# PostgreSQL Driver
+psycopg2-binary>=2.9.9
+
+# Environment Management
+python-dotenv>=1.0.1
+
+# Image Handling for Equipment & Profile Photos
+Pillow>=10.3.0
+
+# Forms & Bootstrap 5 Styling
+django-crispy-forms>=2.1
+crispy-bootstrap5>=2024.2

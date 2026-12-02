@@ -1,0 +1,19 @@
+/* DRLMS Custom Stylesheet (Bootstrap 5 Enhancements) */
+:root {
+    --drlms-primary: #0d6efd;
+    --drlms-dark: #212529;
+}
+
+.table th {
+    font-weight: 600;
+    font-size: 0.85rem;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #6c757d;
+}
+
+.badge-status {
+    padding: 0.4em 0.7em;
+    font-weight: 500;
+    font-size: 0.75rem;
+}
