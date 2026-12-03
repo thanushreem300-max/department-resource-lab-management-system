@@ -1,0 +1,74 @@
+{% extends 'base.html' %}
+
+{% block title %}My Lab Complaints | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">My Lab Complaints</h2>
+        <p class="text-muted small mb-0">Track laboratory problem reports you have submitted and view resolution updates.</p>
+    </div>
+    <a href="{% url 'maintenance:report_problem' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <i class="bi bi-exclamation-triangle me-1"></i>Report a Lab Problem
+    </a>
+</div>
+
+<div class="drlms-card">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-journal-text me-2 text-cyan-dark"></i>Submitted Complaints</h6>
+        <span class="badge drlms-navy-badge">{{ complaints|length }} total</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Tracking ID</th>
+                    <th>Laboratory</th>
+                    <th>Category</th>
+                    <th>Title</th>
+                    <th>Status</th>
+                    <th>Resolution Remarks</th>
+                    <th>Submitted</th>
+                    <th class="text-end">Details</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in complaints %}
+                    <tr>
+                        <td class="fw-semibold text-navy">{{ item.ticket_number }}</td>
+                        <td class="small">
+                            {% if item.laboratory %}
+                                {{ item.laboratory.name }} ({{ item.laboratory.room_number }})
+                            {% elif item.resource %}
+                                {{ item.resource.laboratory.name }} ({{ item.resource.laboratory.room_number }})
+                            {% else %}&mdash;{% endif %}
+                        </td>
+                        <td class="small">{{ item.get_category_display }}</td>
+                        <td class="fw-semibold text-navy">{{ item.title }}</td>
+                        <td>
+                            {% if item.status == 'RESOLVED' %}
+                                <span class="badge bg-success badge-status">{{ item.get_status_display }}</span>
+                            {% elif item.status == 'UNABLE_TO_RESOLVE' or item.status == 'SCRAPPED' %}
+                                <span class="badge bg-danger badge-status">{{ item.get_status_display }}</span>
+                            {% elif item.status == 'IN_PROGRESS' %}
+                                <span class="badge bg-info text-dark badge-status">{{ item.get_status_display }}</span>
+                            {% else %}
+                                <span class="badge bg-warning text-dark badge-status">{{ item.get_status_display }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="small text-muted">{{ item.resolution_remarks|default:"&mdash;"|truncatechars:45 }}</td>
+                        <td class="small text-muted">{{ item.created_at|date:"d M Y, H:i" }}</td>
+                        <td class="text-end">
+                            <a href="{% url 'maintenance:student_detail' item.pk %}" class="btn btn-sm btn-outline-dark">View</a>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="8" class="text-center text-muted py-4 small">You have not reported any laboratory problems yet.</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

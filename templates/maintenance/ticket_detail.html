@@ -1,0 +1,88 @@
+{% extends 'base.html' %}
+{% load crispy_forms_tags %}
+
+{% block title %}{{ ticket.ticket_number }} | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Complaint {{ ticket.ticket_number }}</h2>
+        <p class="text-muted small mb-0">Submitted on {{ ticket.created_at|date:"d M Y, H:i" }}</p>
+    </div>
+    <a href="{% url 'maintenance:ticket_list' %}" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-arrow-left me-1"></i>Back to List
+    </a>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-7">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+                <h6 class="fw-bold text-navy mb-0">Complaint Details</h6>
+                <span class="badge drlms-navy-badge">{{ ticket.get_status_display }}</span>
+            </div>
+            <div class="p-4">
+                <dl class="row small mb-0">
+                    <dt class="col-sm-4 text-muted mb-2">Title</dt>
+                    <dd class="col-sm-8 fw-semibold text-navy mb-2">{{ ticket.title }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Laboratory</dt>
+                    <dd class="col-sm-8 mb-2">
+                        {% if ticket.laboratory %}
+                            {{ ticket.laboratory.name }} (Room {{ ticket.laboratory.room_number }})
+                        {% elif ticket.resource %}
+                            {{ ticket.resource.laboratory.name }} (Room {{ ticket.resource.laboratory.room_number }})
+                        {% else %}&mdash;{% endif %}
+                    </dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Category</dt>
+                    <dd class="col-sm-8 mb-2">{{ ticket.get_category_display }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Affected Equipment</dt>
+                    <dd class="col-sm-8 mb-2">{{ ticket.resource|default:"General Laboratory Facility" }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Reported By</dt>
+                    <dd class="col-sm-8 mb-2">
+                        {% if ticket.reported_by %}
+                            {{ ticket.reported_by.get_full_name|default:ticket.reported_by.username }} ({{ ticket.reported_by.university_id }})
+                        {% else %}&mdash;{% endif %}
+                    </dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Description</dt>
+                    <dd class="col-sm-8 mb-2">{{ ticket.description }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Resolution Remarks</dt>
+                    <dd class="col-sm-8 mb-2">{{ ticket.resolution_remarks|default:"&mdash;" }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-0">Last Updated</dt>
+                    <dd class="col-sm-8 text-muted mb-0">
+                        {% if ticket.updated_by %}
+                            {{ ticket.updated_by.get_full_name|default:ticket.updated_by.username }}
+                            {% if ticket.status_updated_at %}({{ ticket.status_updated_at|date:"d M Y, H:i" }}){% endif %}
+                        {% else %}
+                            Not updated yet
+                        {% endif %}
+                    </dd>
+                </dl>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-5">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-sliders me-2 text-cyan-dark"></i>Update Status &amp; Remarks</h6>
+            </div>
+            <div class="p-4">
+                <form method="post" novalidate>
+                    {% csrf_token %}
+                    {{ form|crispy }}
+                    <button type="submit" class="btn drlms-btn-navy fw-semibold mt-2 w-100">
+                        <i class="bi bi-save me-1"></i>Save Update
+                    </button>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

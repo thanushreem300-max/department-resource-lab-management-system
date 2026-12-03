@@ -12,36 +12,48 @@
             &bull; {% if user.department %}{{ user.department.name }}{% else %}Dept. of Artificial Intelligence &amp; Machine Learning{% endif %}
         </p>
     </div>
-    <div class="d-flex gap-2">
-        <a href="{% url 'users:profile' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
-            <i class="bi bi-person-badge me-1"></i>My Profile
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{% url 'maintenance:faculty_reports' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-clipboard-data me-1"></i>Lab Reports
         </a>
-        <a href="{% url 'users:password_change' %}" class="btn btn-sm btn-outline-secondary">
-            <i class="bi bi-key me-1"></i>Change Password
+        <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-box-seam me-1"></i>Inventory Catalog
+        </a>
+        <a href="{% url 'users:profile' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-person-badge me-1"></i>My Profile
         </a>
     </div>
 </div>
 
 <div class="row g-3 mb-4">
-    <div class="col-sm-6 col-lg-4">
+    <div class="col-sm-6 col-lg-3">
         <div class="drlms-stat-card accent-cyan p-3 h-100">
             <div class="d-flex justify-content-between align-items-center">
-                <span class="text-muted small fw-semibold text-uppercase">Pending Endorsements</span>
-                <i class="bi bi-hourglass-split text-cyan-dark fs-5"></i>
+                <span class="text-muted small fw-semibold text-uppercase">Department Labs</span>
+                <i class="bi bi-building text-cyan-dark fs-5"></i>
             </div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ pending_endorsements_count }}</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ department_labs_count }}</div>
         </div>
     </div>
-    <div class="col-sm-6 col-lg-4">
+    <div class="col-sm-6 col-lg-3">
         <div class="drlms-stat-card p-3 h-100">
             <div class="d-flex justify-content-between align-items-center">
-                <span class="text-muted small fw-semibold text-uppercase">Guided Requests</span>
-                <i class="bi bi-check2-square text-navy fs-5"></i>
+                <span class="text-muted small fw-semibold text-uppercase">Open Lab Reports</span>
+                <i class="bi bi-exclamation-circle text-warning fs-5"></i>
             </div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_guided_count }}</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ open_complaints_count }}</div>
         </div>
     </div>
-    <div class="col-sm-6 col-lg-4">
+    <div class="col-sm-6 col-lg-3">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Total Lab Reports</span>
+                <i class="bi bi-journal-text text-navy fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_complaints_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
         <div class="drlms-stat-card p-3 h-100">
             <div class="d-flex justify-content-between align-items-center">
                 <span class="text-muted small fw-semibold text-uppercase">My Lab Reservations</span>
@@ -55,32 +67,33 @@
 <div class="row g-4">
     <div class="col-lg-8">
         <div class="drlms-card h-100">
-            <div class="px-3 py-3 border-bottom drlms-surface-muted">
-                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-inbox me-2 text-cyan-dark"></i>Student Endorsement Queue</h6>
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-exclamation-circle me-2 text-cyan-dark"></i>Department Lab Problem Reports (Read-Only)</h6>
+                <a href="{% url 'maintenance:faculty_reports' %}" class="btn btn-sm btn-outline-secondary">View All</a>
             </div>
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
                     <thead>
                         <tr>
-                            <th>Tracking Code</th>
-                            <th>Student</th>
-                            <th>Project Title</th>
-                            <th>Purpose</th>
-                            <th>Window</th>
+                            <th>Tracking ID</th>
+                            <th>Laboratory</th>
+                            <th>Category</th>
+                            <th>Problem</th>
+                            <th>Status</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {% for req in pending_endorsements %}
+                        {% for item in relevant_complaints %}
                             <tr>
-                                <td class="fw-semibold text-navy">{{ req.tracking_code }}</td>
-                                <td>{{ req.requester.get_full_name|default:req.requester.username }} ({{ req.requester.university_id }})</td>
-                                <td>{{ req.project_title }}</td>
-                                <td><span class="badge bg-light text-dark border">{{ req.get_purpose_type_display }}</span></td>
-                                <td class="small text-muted">{{ req.requested_start|date:"d M" }} &ndash; {{ req.requested_end|date:"d M" }}</td>
+                                <td class="fw-semibold text-navy small">{{ item.ticket_number }}</td>
+                                <td class="small">{{ item.laboratory.name|default:"&mdash;" }}</td>
+                                <td class="small">{{ item.get_category_display }}</td>
+                                <td class="small">{{ item.title }}</td>
+                                <td><span class="badge bg-secondary badge-status">{{ item.get_status_display }}</span></td>
                             </tr>
                         {% empty %}
                             <tr>
-                                <td colspan="5" class="text-center text-muted py-4 small">No student borrowing requests currently awaiting your endorsement.</td>
+                                <td colspan="5" class="text-center text-muted py-4 small">No laboratory problem reports recorded for your department yet.</td>
                             </tr>
                         {% endfor %}
                     </tbody>
@@ -99,7 +112,7 @@
                     <li class="list-group-item d-flex justify-content-between align-items-center">
                         <div>
                             <div class="fw-semibold text-navy">{{ lab.name }}</div>
-                            <small class="text-muted">{{ lab.code }} &bull; {{ lab.building }} {{ lab.room_number }}</small>
+                            <small class="text-muted">{{ lab.code }} &bull; Room {{ lab.room_number }}</small>
                         </div>
                         <span class="badge drlms-navy-badge">{{ lab.seating_capacity }} seats</span>
                     </li>

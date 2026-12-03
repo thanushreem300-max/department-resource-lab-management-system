@@ -1,53 +1,88 @@
 {% extends 'base.html' %}
 
-{% block title %}BIT {{ portal_department.code|default:"AIML" }} | DRLMS Portal{% endblock %}
+{% block title %}BIT {{ portal_department.code|default:"AIML" }} | DRLMS Portals{% endblock %}
 
 {% block content %}
-<div class="drlms-card p-4 p-md-5">
-    <div class="row align-items-center g-4">
-        <div class="col-lg-8">
-            <span class="badge drlms-navy-badge mb-2">{{ institution_name }} ({{ institution_short }})</span>
-            <h1 class="h2 fw-bold text-navy mb-2">
-                {{ portal_department.name|default:"Department of Artificial Intelligence & Machine Learning" }}
-            </h1>
-            <div class="drlms-accent-rule mb-3"></div>
-            <p class="text-muted mb-4">
-                Department Resource &amp; Lab Management System (DRLMS) for institutional laboratory administration, equipment custody, faculty-endorsed requisitions, and maintenance tracking.
-            </p>
-            <a href="{% url 'users:login' %}" class="btn drlms-btn-navy px-4 py-2 fw-semibold">
-                <i class="bi bi-box-arrow-in-right me-2"></i>Sign In with College USN
+<div class="py-2 py-md-3">
+    <div class="text-center mb-4">
+        <span class="badge drlms-navy-badge mb-2">{{ institution_name }} ({{ institution_short }})</span>
+        <h1 class="h3 fw-bold text-navy mb-1">
+            {{ portal_department.name|default:"Department of Artificial Intelligence & Machine Learning" }}
+        </h1>
+        <p class="text-muted small mb-0">Select your designated DRLMS portal to sign in.</p>
+    </div>
+
+    <div class="row g-3 g-md-4 justify-content-center">
+        <div class="col-sm-6 col-lg-3">
+            <a href="{% url 'users:login_student' %}" class="text-decoration-none d-block h-100">
+                <div class="drlms-stat-card accent-cyan p-4 h-100 d-flex flex-column">
+                    <div class="d-flex align-items-center justify-content-between mb-3">
+                        <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center">
+                            <i class="bi bi-mortarboard-fill"></i>
+                        </span>
+                        <span class="badge drlms-navy-badge">Portal 1</span>
+                    </div>
+                    <h2 class="h5 fw-bold text-navy mb-2">Student / Research Scholar</h2>
+                    <p class="text-muted small mb-4 flex-grow-1">Browse laboratory resources and report or track lab problems.</p>
+                    <span class="btn btn-sm drlms-btn-navy fw-semibold w-100">
+                        <i class="bi bi-box-arrow-in-right me-1"></i>Enter Student Portal
+                    </span>
+                </div>
             </a>
         </div>
-        <div class="col-lg-4">
-            <div class="p-3 rounded-2 drlms-surface-muted border">
-                <h6 class="fw-bold text-navy mb-2">
-                    <i class="bi bi-building me-2 text-cyan-dark"></i>Department Overview
-                </h6>
-                {% if portal_department %}
-                    <p class="small text-muted mb-2">
-                        Department Code: <strong class="text-navy">{{ portal_department.code }}</strong>
-                        {% if portal_department.hod %}
-                            <br>HOD: <strong class="text-navy">{{ portal_department.hod.get_full_name|default:portal_department.hod.username }}</strong>
-                        {% endif %}
-                    </p>
-                    {% if portal_department_labs %}
-                        <div class="small fw-semibold text-navy mb-1">Active Laboratories ({{ portal_department_labs|length }}):</div>
-                        <ul class="list-unstyled small text-muted mb-0">
-                            {% for lab in portal_department_labs|slice:":5" %}
-                                <li class="py-1 border-bottom">
-                                    <span class="fw-semibold text-navy">{{ lab.code }}</span> &mdash; {{ lab.name }}
-                                </li>
-                            {% endfor %}
-                        </ul>
-                    {% else %}
-                        <p class="small text-muted mb-0">Sign in to access your role portal and department laboratories.</p>
-                    {% endif %}
-                {% else %}
-                    <p class="small text-muted mb-0">
-                        Sign in using your institutional College USN or Employee ID to access Student, Faculty, Lab In-Charge, or Administrator portals.
-                    </p>
-                {% endif %}
-            </div>
+
+        <div class="col-sm-6 col-lg-3">
+            <a href="{% url 'users:login_faculty' %}" class="text-decoration-none d-block h-100">
+                <div class="drlms-stat-card accent-cyan p-4 h-100 d-flex flex-column">
+                    <div class="d-flex align-items-center justify-content-between mb-3">
+                        <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center">
+                            <i class="bi bi-person-workspace"></i>
+                        </span>
+                        <span class="badge drlms-navy-badge">Portal 2</span>
+                    </div>
+                    <h2 class="h5 fw-bold text-navy mb-2">Faculty</h2>
+                    <p class="text-muted small mb-4 flex-grow-1">View department laboratory details and lab problem reports.</p>
+                    <span class="btn btn-sm drlms-btn-navy fw-semibold w-100">
+                        <i class="bi bi-box-arrow-in-right me-1"></i>Enter Faculty Portal
+                    </span>
+                </div>
+            </a>
+        </div>
+
+        <div class="col-sm-6 col-lg-3">
+            <a href="{% url 'users:login_lab_incharge' %}" class="text-decoration-none d-block h-100">
+                <div class="drlms-stat-card accent-cyan p-4 h-100 d-flex flex-column">
+                    <div class="d-flex align-items-center justify-content-between mb-3">
+                        <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center">
+                            <i class="bi bi-tools"></i>
+                        </span>
+                        <span class="badge drlms-navy-badge">Portal 3</span>
+                    </div>
+                    <h2 class="h5 fw-bold text-navy mb-2">Lab In-Charge</h2>
+                    <p class="text-muted small mb-4 flex-grow-1">Manage assigned laboratories, inventory, and lab complaints.</p>
+                    <span class="btn btn-sm drlms-btn-navy fw-semibold w-100">
+                        <i class="bi bi-box-arrow-in-right me-1"></i>Enter Lab In-Charge Portal
+                    </span>
+                </div>
+            </a>
+        </div>
+
+        <div class="col-sm-6 col-lg-3">
+            <a href="{% url 'users:login_admin' %}" class="text-decoration-none d-block h-100">
+                <div class="drlms-stat-card accent-cyan p-4 h-100 d-flex flex-column">
+                    <div class="d-flex align-items-center justify-content-between mb-3">
+                        <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center">
+                            <i class="bi bi-shield-lock-fill"></i>
+                        </span>
+                        <span class="badge drlms-navy-badge">Portal 4</span>
+                    </div>
+                    <h2 class="h5 fw-bold text-navy mb-2">Admin</h2>
+                    <p class="text-muted small mb-4 flex-grow-1">Monitor lab complaints and administer users, labs, and department assets.</p>
+                    <span class="btn btn-sm drlms-btn-navy fw-semibold w-100">
+                        <i class="bi bi-box-arrow-in-right me-1"></i>Enter Admin Portal
+                    </span>
+                </div>
+            </a>
         </div>
     </div>
 </div>

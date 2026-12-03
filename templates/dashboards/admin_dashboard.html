@@ -13,7 +13,13 @@
         </p>
     </div>
     <div class="d-flex flex-wrap gap-2">
-        <a href="{% url 'users:user_create' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <a href="{% url 'maintenance:ticket_list' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-wrench-adjustable me-1"></i>Lab Complaints ({{ open_tickets_count }})
+        </a>
+        <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-box-seam me-1"></i>Inventory
+        </a>
+        <a href="{% url 'users:user_create' %}" class="btn btn-sm btn-outline-dark">
             <i class="bi bi-person-plus me-1"></i>Provision User
         </a>
         <a href="{% url 'departments:department_overview' %}" class="btn btn-sm btn-outline-dark">
@@ -45,22 +51,28 @@
         </div>
     </div>
     <div class="col-6 col-md-4 col-xl-2">
-        <div class="drlms-stat-card p-3 h-100">
-            <div class="text-muted small fw-semibold text-uppercase">Assets</div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_resources_count }}</div>
-        </div>
+        <a href="{% url 'inventory:resource_list' %}" class="text-decoration-none d-block h-100">
+            <div class="drlms-stat-card p-3 h-100">
+                <div class="text-muted small fw-semibold text-uppercase">Physical Assets</div>
+                <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_resources_count }}</div>
+            </div>
+        </a>
     </div>
     <div class="col-6 col-md-4 col-xl-2">
-        <div class="drlms-stat-card p-3 h-100">
-            <div class="text-muted small fw-semibold text-uppercase">Pending Req.</div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ pending_requests_count }}</div>
-        </div>
+        <a href="{% url 'maintenance:ticket_list' %}" class="text-decoration-none d-block h-100">
+            <div class="drlms-stat-card p-3 h-100">
+                <div class="text-muted small fw-semibold text-uppercase">Open Complaints</div>
+                <div class="h3 fw-bold text-navy mt-2 mb-0">{{ open_tickets_count }}</div>
+            </div>
+        </a>
     </div>
     <div class="col-6 col-md-4 col-xl-2">
-        <div class="drlms-stat-card p-3 h-100">
-            <div class="text-muted small fw-semibold text-uppercase">Open Tickets</div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ open_tickets_count }}</div>
-        </div>
+        <a href="{% url 'maintenance:ticket_list' %}" class="text-decoration-none d-block h-100">
+            <div class="drlms-stat-card p-3 h-100">
+                <div class="text-muted small fw-semibold text-uppercase">Total Complaints</div>
+                <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_tickets_count }}</div>
+            </div>
+        </a>
     </div>
 </div>
 

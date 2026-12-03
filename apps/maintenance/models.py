@@ -2,9 +2,20 @@ import uuid
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.utils import timezone
 
 
 class MaintenanceTicket(models.Model):
+    class ProblemCategory(models.TextChoices):
+        DESKTOP = 'DESKTOP', 'Desktop / Computer'
+        KEYBOARD_MOUSE = 'KEYBOARD_MOUSE', 'Keyboard / Mouse'
+        PROJECTOR = 'PROJECTOR', 'Projector'
+        AC = 'AC', 'AC'
+        INTERNET_WIFI = 'INTERNET_WIFI', 'Internet / Wi-Fi'
+        INSTALLED_SOFTWARE = 'INSTALLED_SOFTWARE', 'Installed Software'
+        ELECTRICAL_POWER = 'ELECTRICAL_POWER', 'Electrical / Power'
+        OTHER_FACILITIES = 'OTHER_FACILITIES', 'Other Laboratory Facilities'
+
     class Severity(models.TextChoices):
         LOW = 'LOW', 'Low - Minor cosmetic or calibration'
         MEDIUM = 'MEDIUM', 'Medium - Degraded functionality'
@@ -12,11 +23,13 @@ class MaintenanceTicket(models.Model):
         CRITICAL = 'CRITICAL', 'Critical - Safety hazard / Short circuit'
 
     class MaintenanceStatus(models.TextChoices):
-        OPEN = 'OPEN', 'Ticket Logged - Awaiting Diagnosis'
+        OPEN = 'OPEN', 'Open'
+        IN_PROGRESS = 'IN_PROGRESS', 'In Progress'
         UNDER_DIAGNOSIS = 'UNDER_DIAGNOSIS', 'Technician Diagnosing'
         UNDER_REPAIR = 'UNDER_REPAIR', 'Active Bench Repair'
         WAITING_PARTS = 'WAITING_PARTS', 'Awaiting Spare Parts / Vendor'
-        RESOLVED = 'RESOLVED', 'Repaired & Verified OK'
+        RESOLVED = 'RESOLVED', 'Resolved'
+        UNABLE_TO_RESOLVE = 'UNABLE_TO_RESOLVE', 'Unable to Resolve'
         SCRAPPED = 'SCRAPPED', 'Irreparable - Asset Scrapped'
 
     id = models.UUIDField(
@@ -29,13 +42,30 @@ class MaintenanceTicket(models.Model):
         max_length=32,
         unique=True,
         db_index=True,
-        verbose_name="Maintenance Ticket Number"
+        verbose_name="Complaint / Ticket ID"
+    )
+    laboratory = models.ForeignKey(
+        'departments.Laboratory',
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='maintenance_tickets',
+        verbose_name="Laboratory"
+    )
+    category = models.CharField(
+        max_length=30,
+        choices=ProblemCategory.choices,
+        default=ProblemCategory.OTHER_FACILITIES,
+        db_index=True,
+        verbose_name="Problem Category"
     )
     resource = models.ForeignKey(
         'inventory.Resource',
         on_delete=models.CASCADE,
+        null=True,
+        blank=True,
         related_name='maintenance_tickets',
-        verbose_name="Defective Asset"
+        verbose_name="Affected Equipment"
     )
     reported_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -45,20 +75,12 @@ class MaintenanceTicket(models.Model):
         related_name='tickets_reported',
         verbose_name="Reported By"
     )
-    origin_return_record = models.ForeignKey(
-        'requests.ReturnRecord',
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name='maintenance_tickets',
-        verbose_name="Originating Return Record"
-    )
     title = models.CharField(
         max_length=200,
-        verbose_name="Fault Summary"
+        verbose_name="Problem Title"
     )
     description = models.TextField(
-        verbose_name="Defect Symptoms & Diagnostics"
+        verbose_name="Problem Description"
     )
     severity = models.CharField(
         max_length=20,
@@ -72,7 +94,25 @@ class MaintenanceTicket(models.Model):
         choices=MaintenanceStatus.choices,
         default=MaintenanceStatus.OPEN,
         db_index=True,
-        verbose_name="Repair Status"
+        verbose_name="Complaint / Repair Status"
+    )
+    resolution_remarks = models.TextField(
+        blank=True,
+        default='',
+        verbose_name="Resolution Remarks"
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='updated_maintenance_tickets',
+        verbose_name="Last Updated By"
+    )
+    status_updated_at = models.DateTimeField(
+        blank=True,
+        null=True,
+        verbose_name="Status Updated At"
     )
     created_at = models.DateTimeField(
         auto_now_add=True,
@@ -98,10 +138,29 @@ class MaintenanceTicket(models.Model):
         ]
         indexes = [
             models.Index(fields=['resource', 'status'], name='idx_mnt_resource_status'),
+            models.Index(fields=['laboratory', 'status'], name='idx_mnt_lab_status'),
         ]
 
     def __str__(self):
-        return f"{self.ticket_number} - {self.resource.name} ({self.get_status_display()})"
+        target = self.resource.name if self.resource else (self.laboratory.name if self.laboratory else 'Lab Facility')
+        return f"{self.ticket_number} - {target} ({self.get_status_display()})"
+
+    def clean(self):
+        super().clean()
+        if self.resource and self.laboratory and self.resource.laboratory_id != self.laboratory_id:
+            raise ValidationError({
+                'resource': 'Selected equipment does not belong to the chosen laboratory.'
+            })
+        if self.resource and not self.laboratory:
+            self.laboratory = self.resource.laboratory
+
+    def save(self, *args, **kwargs):
+        if not self.ticket_number:
+            prefix = timezone.localdate().strftime('MNT-%Y%m')
+            self.ticket_number = f"{prefix}-{uuid.uuid4().hex[:6].upper()}"
+        if self.resource and not self.laboratory:
+            self.laboratory = self.resource.laboratory
+        super().save(*args, **kwargs)
 
 
 class RepairHistory(models.Model):

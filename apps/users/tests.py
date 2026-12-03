@@ -377,3 +377,45 @@ class RoleBasedAccessControlTests(TestCase):
         self.assertEqual(dept_resp.status_code, 200)
         self.assertContains(dept_resp, 'HOD:')
         self.assertContains(dept_resp, self.faculty.username)
+
+    def test_homepage_shows_only_four_portals_and_enforces_portal_role(self):
+        home_resp = self.client.get(reverse('home'))
+        self.assertEqual(home_resp.status_code, 200)
+        self.assertContains(home_resp, 'Student / Research Scholar')
+        self.assertContains(home_resp, 'Faculty')
+        self.assertContains(home_resp, 'Lab In-Charge')
+        self.assertContains(home_resp, 'Admin')
+        self.assertContains(home_resp, reverse('users:login_student'))
+        self.assertContains(home_resp, reverse('users:login_faculty'))
+        self.assertContains(home_resp, reverse('users:login_lab_incharge'))
+        self.assertContains(home_resp, reverse('users:login_admin'))
+
+        # Wrong portal login is rejected on the server
+        wrong_resp = self.client.post(
+            reverse('users:login_admin'),
+            {'university_id': self.student.university_id, 'password': 'Password123!'},
+        )
+        self.assertEqual(wrong_resp.status_code, 200)
+        self.assertContains(wrong_resp, 'Access denied')
+        self.assertFalse(wrong_resp.wsgi_request.user.is_authenticated)
+
+        # Matching portal login succeeds and routes to role dashboard
+        portal_cases = [
+            ('users:login_student', self.student, 'core:student_dashboard'),
+            ('users:login_faculty', self.faculty, 'core:faculty_dashboard'),
+            ('users:login_lab_incharge', self.incharge_a, 'core:lab_incharge_dashboard'),
+            ('users:login_admin', self.admin, 'core:admin_dashboard'),
+        ]
+        for login_url, account, expected_dash in portal_cases:
+            self.client.logout()
+            resp = self.client.post(
+                reverse(login_url),
+                {'university_id': account.university_id, 'password': 'Password123!'},
+                follow=True,
+            )
+            self.assertRedirects(
+                resp,
+                reverse(expected_dash),
+                status_code=302,
+                target_status_code=200,
+            )

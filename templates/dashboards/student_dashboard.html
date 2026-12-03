@@ -12,12 +12,15 @@
             &bull; {% if user.department %}{{ user.department.name }}{% else %}Dept. of Artificial Intelligence &amp; Machine Learning{% endif %}
         </p>
     </div>
-    <div class="d-flex gap-2">
-        <a href="{% url 'users:profile' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
-            <i class="bi bi-person-badge me-1"></i>My Profile
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{% url 'maintenance:report_problem' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-exclamation-triangle me-1"></i>Report a Lab Problem
         </a>
-        <a href="{% url 'users:password_change' %}" class="btn btn-sm btn-outline-secondary">
-            <i class="bi bi-key me-1"></i>Change Password
+        <a href="{% url 'maintenance:student_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-journal-text me-1"></i>My Complaints
+        </a>
+        <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-box-seam me-1"></i>Inventory
         </a>
     </div>
 </div>
@@ -35,28 +38,28 @@
     <div class="col-sm-6 col-xl-3">
         <div class="drlms-stat-card p-3 h-100">
             <div class="d-flex justify-content-between align-items-center">
-                <span class="text-muted small fw-semibold text-uppercase">Active Requests</span>
-                <i class="bi bi-arrow-left-right text-navy fs-5"></i>
+                <span class="text-muted small fw-semibold text-uppercase">Open Complaints</span>
+                <i class="bi bi-exclamation-circle text-warning fs-5"></i>
             </div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ active_requests_count }}</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ open_complaints_count }}</div>
         </div>
     </div>
     <div class="col-sm-6 col-xl-3">
         <div class="drlms-stat-card p-3 h-100">
             <div class="d-flex justify-content-between align-items-center">
-                <span class="text-muted small fw-semibold text-uppercase">Total Requests</span>
-                <i class="bi bi-journal-text text-navy fs-5"></i>
+                <span class="text-muted small fw-semibold text-uppercase">Resolved Complaints</span>
+                <i class="bi bi-check-circle text-success fs-5"></i>
             </div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_requests_count }}</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ resolved_complaints_count }}</div>
         </div>
     </div>
     <div class="col-sm-6 col-xl-3">
         <div class="drlms-stat-card p-3 h-100">
             <div class="d-flex justify-content-between align-items-center">
-                <span class="text-muted small fw-semibold text-uppercase">Overdue Returns</span>
-                <i class="bi bi-exclamation-triangle text-danger fs-5"></i>
+                <span class="text-muted small fw-semibold text-uppercase">Lab Reservations</span>
+                <i class="bi bi-calendar-event text-navy fs-5"></i>
             </div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ overdue_requests_count }}</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ reservations_count }}</div>
         </div>
     </div>
 </div>
@@ -65,30 +68,34 @@
     <div class="col-lg-7">
         <div class="drlms-card h-100">
             <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
-                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-clipboard-check me-2 text-cyan-dark"></i>Recent Borrowing Requests</h6>
-                <span class="badge bg-light text-dark border">{{ total_requests_count }}</span>
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-journal-text me-2 text-cyan-dark"></i>My Lab Problem Reports</h6>
+                <a href="{% url 'maintenance:student_list' %}" class="btn btn-sm btn-outline-secondary">View All ({{ total_complaints_count }})</a>
             </div>
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
                     <thead>
                         <tr>
-                            <th>Tracking Code</th>
-                            <th>Project</th>
-                            <th>Faculty Guide</th>
+                            <th>Tracking ID</th>
+                            <th>Laboratory</th>
+                            <th>Problem</th>
                             <th>Status</th>
+                            <th>Remarks</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {% for req in recent_requests %}
+                        {% for item in recent_complaints %}
                             <tr>
-                                <td class="fw-semibold text-navy">{{ req.tracking_code }}</td>
-                                <td>{{ req.project_title }}</td>
-                                <td class="small text-muted">{% if req.project_guide %}{{ req.project_guide.get_full_name|default:req.project_guide.username }}{% else %}&mdash;{% endif %}</td>
-                                <td><span class="badge bg-secondary badge-status">{{ req.get_status_display }}</span></td>
+                                <td class="fw-semibold text-navy">
+                                    <a href="{% url 'maintenance:student_detail' item.pk %}" class="text-navy text-decoration-none">{{ item.ticket_number }}</a>
+                                </td>
+                                <td class="small">{{ item.laboratory.name|default:"&mdash;" }}</td>
+                                <td class="small">{{ item.title }}</td>
+                                <td><span class="badge bg-secondary badge-status">{{ item.get_status_display }}</span></td>
+                                <td class="small text-muted">{{ item.resolution_remarks|default:"&mdash;"|truncatechars:35 }}</td>
                             </tr>
                         {% empty %}
                             <tr>
-                                <td colspan="4" class="text-center text-muted py-4 small">No borrowing requests recorded for your account yet.</td>
+                                <td colspan="5" class="text-center text-muted py-4 small">No lab problem reports submitted yet.</td>
                             </tr>
                         {% endfor %}
                     </tbody>

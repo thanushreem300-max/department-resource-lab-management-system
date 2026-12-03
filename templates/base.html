@@ -49,10 +49,31 @@
                     <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'student_dashboard' or request.resolver_match.url_name == 'faculty_dashboard' or request.resolver_match.url_name == 'lab_incharge_dashboard' or request.resolver_match.url_name == 'admin_dashboard' %}active{% endif %}" href="{% url 'dashboard' %}">
                         <i class="bi bi-grid-1x2-fill me-2"></i>Dashboard
                     </a>
+                    <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'inventory' %}active{% endif %}" href="{% url 'inventory:resource_list' %}">
+                        <i class="bi bi-box-seam-fill me-2"></i>Inventory Catalog
+                    </a>
+
+                    {% if user.is_student %}
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'report_problem' %}active{% endif %}" href="{% url 'maintenance:report_problem' %}">
+                            <i class="bi bi-exclamation-triangle-fill me-2"></i>Report a Lab Problem
+                        </a>
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'maintenance' and request.resolver_match.url_name != 'report_problem' %}active{% endif %}" href="{% url 'maintenance:student_list' %}">
+                            <i class="bi bi-journal-text me-2"></i>My Complaints
+                        </a>
+                    {% endif %}
+
+                    {% if user.is_faculty %}
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'faculty_reports' %}active{% endif %}" href="{% url 'maintenance:faculty_reports' %}">
+                            <i class="bi bi-clipboard-data-fill me-2"></i>Lab Reports
+                        </a>
+                    {% endif %}
 
                     {% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}
                         <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'departments' and request.resolver_match.url_name != 'department_overview' %}active{% endif %}" href="{% url 'departments:managed_labs' %}">
                             <i class="bi bi-building-gear me-2"></i>{% if user.is_admin_or_hod or user.is_superuser %}All Laboratories{% else %}My Laboratories{% endif %}
+                        </a>
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'maintenance' %}active{% endif %}" href="{% url 'maintenance:ticket_list' %}">
+                            <i class="bi bi-wrench-adjustable me-2"></i>Lab Complaints
                         </a>
                     {% endif %}
 
@@ -140,8 +161,8 @@
                     <span class="d-none d-sm-inline text-white-50 small ms-2">{{ portal_department.code|default:"AIML" }} Department Portal</span>
                 </div>
             </a>
-            <a class="btn btn-sm drlms-btn-cyan fw-semibold" href="{% url 'users:login' %}">
-                <i class="bi bi-box-arrow-in-right me-1"></i>Sign In
+            <a class="btn btn-sm drlms-btn-cyan fw-semibold" href="{% url 'home' %}">
+                <i class="bi bi-grid-fill me-1"></i>Portals
             </a>
         </div>
     </nav>

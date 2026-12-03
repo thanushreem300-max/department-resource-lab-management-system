@@ -1,3 +1,1 @@
-from django.shortcuts import render
-
-# Create your views here.
+# Equipment borrowing workflow removed per institutional process.

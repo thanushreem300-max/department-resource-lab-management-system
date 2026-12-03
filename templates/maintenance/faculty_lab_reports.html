@@ -1,0 +1,71 @@
+{% extends 'base.html' %}
+
+{% block title %}Department Lab Reports | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Department Laboratories &amp; Problem Reports</h2>
+        <p class="text-muted small mb-0">Read-only overview of department laboratory status and student-reported issues.</p>
+    </div>
+    <a href="{% url 'dashboard' %}" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
+    </a>
+</div>
+
+<div class="row g-3 mb-4">
+    {% for lab in department_labs %}
+        <div class="col-md-6">
+            <div class="drlms-card p-3 h-100">
+                <div class="d-flex justify-content-between align-items-start mb-1">
+                    <span class="badge drlms-navy-badge">{{ lab.code }}</span>
+                    <span class="badge bg-success badge-status">Operational</span>
+                </div>
+                <h6 class="fw-bold text-navy mb-1">{{ lab.name }}</h6>
+                <div class="small text-muted">
+                    Room {{ lab.room_number }} &bull; {{ lab.seating_capacity }} seats &bull; {{ lab.total_workstations }} workstations
+                </div>
+            </div>
+        </div>
+    {% endfor %}
+</div>
+
+<div class="drlms-card">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-exclamation-circle me-2 text-cyan-dark"></i>Laboratory Problem Reports</h6>
+        <span class="badge bg-light text-dark border">{{ complaints|length }} total</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Tracking ID</th>
+                    <th>Laboratory</th>
+                    <th>Category</th>
+                    <th>Problem</th>
+                    <th>Status</th>
+                    <th>Resolution Remarks</th>
+                    <th>Reported</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in complaints %}
+                    <tr>
+                        <td class="fw-semibold text-navy small">{{ item.ticket_number }}</td>
+                        <td class="small">{{ item.laboratory.name|default:"&mdash;" }}</td>
+                        <td class="small">{{ item.get_category_display }}</td>
+                        <td class="small fw-semibold text-navy">{{ item.title }}</td>
+                        <td><span class="badge bg-secondary badge-status">{{ item.get_status_display }}</span></td>
+                        <td class="small text-muted">{{ item.resolution_remarks|default:"&mdash;" }}</td>
+                        <td class="small text-muted">{{ item.created_at|date:"d M Y" }}</td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="7" class="text-center text-muted py-4 small">No laboratory problem reports recorded.</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

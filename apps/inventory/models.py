@@ -51,9 +51,9 @@ class ResourceCategory(models.Model):
 
 class Resource(models.Model):
     class ResourceStatus(models.TextChoices):
-        AVAILABLE = 'AVAILABLE', 'Available for Borrowing'
-        RESERVED = 'RESERVED', 'Reserved for Confirmed Request'
-        ISSUED = 'ISSUED', 'Currently Checked Out'
+        AVAILABLE = 'AVAILABLE', 'Available'
+        RESERVED = 'RESERVED', 'Reserved'
+        ISSUED = 'ISSUED', 'Currently Issued'
         IN_MAINTENANCE = 'IN_MAINTENANCE', 'Under Inspection / Repair'
         DECOMMISSIONED = 'DECOMMISSIONED', 'Retired / Scrapped'
 
@@ -97,6 +97,26 @@ class Resource(models.Model):
         blank=True,
         null=True,
         verbose_name="Brand & Model Number"
+    )
+    brand = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        verbose_name="Brand"
+    )
+    model_number = models.CharField(
+        max_length=150,
+        blank=True,
+        default='',
+        verbose_name="Model"
+    )
+    quantity = models.PositiveIntegerField(
+        default=1,
+        verbose_name="Total Quantity"
+    )
+    available_quantity = models.PositiveIntegerField(
+        default=1,
+        verbose_name="Available Quantity"
     )
     serial_number = models.CharField(
         max_length=100,
@@ -188,10 +208,89 @@ class Resource(models.Model):
             raise ValidationError({
                 'category': "Durable Resource cannot be assigned to a consumable category."
             })
+        if self.quantity < 1:
+            raise ValidationError({
+                'quantity': "Total quantity must be at least 1."
+            })
+        if self.available_quantity > self.quantity:
+            raise ValidationError({
+                'available_quantity': "Available quantity cannot exceed total quantity."
+            })
+
+    def save(self, *args, **kwargs):
+        if not self.brand_model and (self.brand or self.model_number):
+            self.brand_model = f"{self.brand} {self.model_number}".strip()
+        super().save(*args, **kwargs)
 
     @property
     def is_available(self):
-        return self.status == self.ResourceStatus.AVAILABLE
+        return (
+            self.status == self.ResourceStatus.AVAILABLE
+            and self.available_quantity > 0
+            and self.laboratory.is_active
+        )
+
+    @property
+    def specifications_display(self):
+        if not self.specifications:
+            return "—"
+        if isinstance(self.specifications, dict):
+            if 'summary' in self.specifications:
+                return str(self.specifications['summary'])
+            return ", ".join(f"{k}: {v}" for k, v in self.specifications.items())
+        return str(self.specifications)
+
+
+class InstalledSoftware(models.Model):
+    """Installed laboratory software tracked separately from physical inventory."""
+
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False,
+        help_text="Unique identifier (UUIDv4)"
+    )
+    laboratory = models.ForeignKey(
+        'departments.Laboratory',
+        on_delete=models.CASCADE,
+        related_name='installed_software',
+        verbose_name="Laboratory"
+    )
+    name = models.CharField(
+        max_length=150,
+        verbose_name="Software Name"
+    )
+    version = models.CharField(
+        max_length=50,
+        blank=True,
+        default='',
+        verbose_name="Version"
+    )
+    license_type = models.CharField(
+        max_length=100,
+        blank=True,
+        default='',
+        verbose_name="License Type"
+    )
+    notes = models.TextField(
+        blank=True,
+        default='',
+        verbose_name="Notes"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'inventory_installedsoftware'
+        ordering = ['laboratory__code', 'name']
+        verbose_name = 'Installed Software'
+        verbose_name_plural = 'Installed Software'
+        constraints = [
+            models.UniqueConstraint(fields=['laboratory', 'name'], name='unique_lab_software_name'),
+        ]
+
+    def __str__(self):
+        ver = f" {self.version}" if self.version else ""
+        return f"{self.name}{ver} ({self.laboratory.code})"
 
 
 class ConsumableItem(models.Model):

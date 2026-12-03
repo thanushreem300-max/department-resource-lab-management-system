@@ -1,0 +1,72 @@
+{% extends 'base.html' %}
+
+{% block title %}{{ complaint.ticket_number }} | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Complaint {{ complaint.ticket_number }}</h2>
+        <p class="text-muted small mb-0">Submitted on {{ complaint.created_at|date:"d M Y, H:i" }}</p>
+    </div>
+    <a href="{% url 'maintenance:student_list' %}" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-arrow-left me-1"></i>Back to My Complaints
+    </a>
+</div>
+
+<div class="drlms-card p-4">
+    <div class="d-flex flex-wrap justify-content-between align-items-center pb-3 mb-3 border-bottom gap-2">
+        <h5 class="fw-bold text-navy mb-0">{{ complaint.title }}</h5>
+        {% if complaint.status == 'RESOLVED' %}
+            <span class="badge bg-success badge-status">{{ complaint.get_status_display }}</span>
+        {% elif complaint.status == 'UNABLE_TO_RESOLVE' or complaint.status == 'SCRAPPED' %}
+            <span class="badge bg-danger badge-status">{{ complaint.get_status_display }}</span>
+        {% elif complaint.status == 'IN_PROGRESS' %}
+            <span class="badge bg-info text-dark badge-status">{{ complaint.get_status_display }}</span>
+        {% else %}
+            <span class="badge bg-warning text-dark badge-status">{{ complaint.get_status_display }}</span>
+        {% endif %}
+    </div>
+
+    <dl class="row small mb-0">
+        <dt class="col-sm-3 text-muted mb-2">Tracking ID</dt>
+        <dd class="col-sm-9 fw-semibold text-navy mb-2">{{ complaint.ticket_number }}</dd>
+
+        <dt class="col-sm-3 text-muted mb-2">Laboratory</dt>
+        <dd class="col-sm-9 mb-2">
+            {% if complaint.laboratory %}
+                {{ complaint.laboratory.name }} (Room {{ complaint.laboratory.room_number }})
+            {% elif complaint.resource %}
+                {{ complaint.resource.laboratory.name }} (Room {{ complaint.resource.laboratory.room_number }})
+            {% else %}&mdash;{% endif %}
+        </dd>
+
+        <dt class="col-sm-3 text-muted mb-2">Problem Category</dt>
+        <dd class="col-sm-9 mb-2">{{ complaint.get_category_display }}</dd>
+
+        <dt class="col-sm-3 text-muted mb-2">Affected Equipment</dt>
+        <dd class="col-sm-9 mb-2">
+            {% if complaint.resource %}
+                {{ complaint.resource.name }}{% if complaint.resource.brand_model %} ({{ complaint.resource.brand_model }}){% endif %} [{{ complaint.resource.asset_tag }}]
+            {% else %}
+                General Laboratory Facility
+            {% endif %}
+        </dd>
+
+        <dt class="col-sm-3 text-muted mb-2">Description</dt>
+        <dd class="col-sm-9 mb-2">{{ complaint.description }}</dd>
+
+        <dt class="col-sm-3 text-muted mb-2">Resolution Remarks</dt>
+        <dd class="col-sm-9 fw-semibold text-navy mb-2">{{ complaint.resolution_remarks|default:"Pending review by Lab In-Charge." }}</dd>
+
+        <dt class="col-sm-3 text-muted mb-0">Last Updated</dt>
+        <dd class="col-sm-9 text-muted mb-0">
+            {% if complaint.updated_by %}
+                {{ complaint.updated_by.get_full_name|default:complaint.updated_by.username }}
+                {% if complaint.status_updated_at %}on {{ complaint.status_updated_at|date:"d M Y, H:i" }}{% endif %}
+            {% else %}
+                Not updated yet
+            {% endif %}
+        </dd>
+    </dl>
+</div>
+{% endblock %}

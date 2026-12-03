@@ -1,5 +1,5 @@
 from django.contrib.auth.decorators import login_required
-from django.db.models import Count, F
+from django.db.models import Count, F, Q, Sum
 from django.shortcuts import redirect, render
 from django.views.generic import TemplateView
 
@@ -7,9 +7,14 @@ from apps.core.models import AuditLog
 from apps.departments.models import Department, LabReservation, Laboratory
 from apps.inventory.models import ConsumableItem, Resource
 from apps.maintenance.models import MaintenanceTicket
-from apps.requests.models import BorrowingRequest
 from apps.users.models import User
 from apps.users.permissions import RoleRequiredMixin
+
+TERMINAL_TICKET_STATUSES = [
+    MaintenanceTicket.MaintenanceStatus.RESOLVED,
+    MaintenanceTicket.MaintenanceStatus.UNABLE_TO_RESOLVE,
+    MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+]
 
 
 def home_view(request):
@@ -41,33 +46,36 @@ class StudentDashboardView(RoleRequiredMixin, TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         user = self.request.user
-        my_requests = BorrowingRequest.objects.filter(requester=user).select_related('project_guide')
+        my_complaints = (
+            MaintenanceTicket.objects.filter(reported_by=user)
+            .select_related('laboratory', 'resource', 'updated_by')
+            .order_by('-created_at')
+        )
         my_reservations = LabReservation.objects.filter(requested_by=user).select_related('laboratory')
 
         context.update({
-            'recent_requests': my_requests[:5],
-            'total_requests_count': my_requests.count(),
-            'active_requests_count': my_requests.filter(
-                status__in=[
-                    BorrowingRequest.RequestStatus.SUBMITTED,
-                    BorrowingRequest.RequestStatus.FACULTY_ENDORSED,
-                    BorrowingRequest.RequestStatus.DISPATCHED,
-                ]
-            ).count(),
-            'overdue_requests_count': my_requests.filter(
-                status=BorrowingRequest.RequestStatus.OVERDUE
+            'recent_complaints': my_complaints[:5],
+            'total_complaints_count': my_complaints.count(),
+            'open_complaints_count': my_complaints.exclude(status__in=TERMINAL_TICKET_STATUSES).count(),
+            'resolved_complaints_count': my_complaints.filter(
+                status=MaintenanceTicket.MaintenanceStatus.RESOLVED
             ).count(),
             'recent_reservations': my_reservations[:5],
             'reservations_count': my_reservations.count(),
-            'available_resources_count': Resource.objects.filter(
-                status=Resource.ResourceStatus.AVAILABLE
-            ).count(),
+            'available_resources_count': (
+                Resource.objects.filter(
+                    status=Resource.ResourceStatus.AVAILABLE,
+                    available_quantity__gt=0,
+                    laboratory__is_active=True,
+                ).aggregate(total=Sum('available_quantity'))['total']
+                or 0
+            ),
         })
         return context
 
 
 class FacultyDashboardView(RoleRequiredMixin, TemplateView):
-    """Dashboard restricted to FACULTY users."""
+    """Dashboard restricted to FACULTY users (read-only lab info and problem reports)."""
 
     allowed_roles = (User.Role.FACULTY,)
     template_name = 'dashboards/faculty_dashboard.html'
@@ -75,20 +83,31 @@ class FacultyDashboardView(RoleRequiredMixin, TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         user = self.request.user
-        guided_requests = BorrowingRequest.objects.filter(project_guide=user).select_related('requester')
-        pending_endorsements = guided_requests.filter(status=BorrowingRequest.RequestStatus.SUBMITTED)
+        target_dept = user.department or Department.objects.filter(code__iexact='AIML').first()
         department_labs = (
-            Laboratory.objects.filter(department=user.department, is_active=True)
-            if user.department
+            Laboratory.objects.filter(department=target_dept, is_active=True)
+            .select_related('in_charge')
+            .order_by('room_number', 'code')
+            if target_dept
             else Laboratory.objects.none()
+        )
+        relevant_complaints = (
+            MaintenanceTicket.objects.filter(
+                Q(laboratory__in=department_labs) | Q(resource__laboratory__in=department_labs)
+            )
+            .select_related('laboratory', 'resource', 'reported_by')
+            .order_by('-created_at')
         )
 
         context.update({
-            'pending_endorsements': pending_endorsements[:10],
-            'pending_endorsements_count': pending_endorsements.count(),
-            'total_guided_count': guided_requests.count(),
-            'my_reservations_count': LabReservation.objects.filter(requested_by=user).count(),
             'department_labs': department_labs,
+            'department_labs_count': department_labs.count(),
+            'relevant_complaints': relevant_complaints[:10],
+            'open_complaints_count': relevant_complaints.exclude(
+                status__in=TERMINAL_TICKET_STATUSES
+            ).count(),
+            'total_complaints_count': relevant_complaints.count(),
+            'my_reservations_count': LabReservation.objects.filter(requested_by=user).count(),
         })
         return context
 
@@ -112,22 +131,24 @@ class LabInChargeDashboardView(RoleRequiredMixin, TemplateView):
             laboratory__in=managed_labs,
             status=LabReservation.ReservationStatus.PENDING,
         ).select_related('laboratory', 'requested_by')
-        open_tickets = MaintenanceTicket.objects.filter(
-            resource__laboratory__in=managed_labs,
-        ).exclude(
-            status__in=[
-                MaintenanceTicket.MaintenanceStatus.RESOLVED,
-                MaintenanceTicket.MaintenanceStatus.SCRAPPED,
-            ]
-        ).select_related('resource')
+        open_tickets = (
+            MaintenanceTicket.objects.filter(
+                Q(laboratory__in=managed_labs) | Q(resource__laboratory__in=managed_labs)
+            )
+            .exclude(status__in=TERMINAL_TICKET_STATUSES)
+            .select_related('laboratory', 'resource', 'reported_by')
+            .order_by('-created_at')
+        )
 
         context.update({
             'managed_labs': managed_labs,
             'managed_labs_count': managed_labs.count(),
-            'lab_resources_count': lab_resources.count(),
-            'available_lab_resources_count': lab_resources.filter(
-                status=Resource.ResourceStatus.AVAILABLE
-            ).count(),
+            'lab_resources_count': lab_resources.aggregate(total=Sum('quantity'))['total'] or 0,
+            'available_lab_resources_count': (
+                lab_resources.filter(status=Resource.ResourceStatus.AVAILABLE)
+                .aggregate(total=Sum('available_quantity'))['total']
+                or 0
+            ),
             'low_stock_consumables': low_stock_consumables[:10],
             'low_stock_count': low_stock_consumables.count(),
             'pending_reservations': pending_reservations[:10],
@@ -139,7 +160,7 @@ class LabInChargeDashboardView(RoleRequiredMixin, TemplateView):
 
 
 class AdminDashboardView(RoleRequiredMixin, TemplateView):
-    """Command center dashboard restricted to ADMIN / HOD users."""
+    """Command center dashboard restricted to ADMIN users."""
 
     allowed_roles = (User.Role.ADMIN,)
     template_name = 'dashboards/admin_dashboard.html'
@@ -150,23 +171,14 @@ class AdminDashboardView(RoleRequiredMixin, TemplateView):
             row['role']: row['total']
             for row in User.objects.values('role').annotate(total=Count('id'))
         }
+        all_tickets = MaintenanceTicket.objects.all()
         context.update({
             'total_users_count': User.objects.count(),
             'total_departments_count': Department.objects.count(),
             'total_labs_count': Laboratory.objects.count(),
-            'total_resources_count': Resource.objects.count(),
-            'pending_requests_count': BorrowingRequest.objects.filter(
-                status__in=[
-                    BorrowingRequest.RequestStatus.SUBMITTED,
-                    BorrowingRequest.RequestStatus.FACULTY_ENDORSED,
-                ]
-            ).count(),
-            'open_tickets_count': MaintenanceTicket.objects.exclude(
-                status__in=[
-                    MaintenanceTicket.MaintenanceStatus.RESOLVED,
-                    MaintenanceTicket.MaintenanceStatus.SCRAPPED,
-                ]
-            ).count(),
+            'total_resources_count': Resource.objects.aggregate(total=Sum('quantity'))['total'] or 0,
+            'open_tickets_count': all_tickets.exclude(status__in=TERMINAL_TICKET_STATUSES).count(),
+            'total_tickets_count': all_tickets.count(),
             'role_counts': {
                 'STUDENT': role_counts.get(User.Role.STUDENT, 0),
                 'FACULTY': role_counts.get(User.Role.FACULTY, 0),

@@ -24,6 +24,38 @@ class DRLMSLoginView(LoginView):
     template_name = 'users/login.html'
     authentication_form = USNLoginForm
     redirect_authenticated_user = True
+    portal_role = None
+    portal_title = 'DRLMS Portal Sign In'
+    portal_subtitle = 'Enter your institutional College USN or Employee ID and password.'
+    portal_icon = 'bi-cpu-fill'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context.update({
+            'portal_role': self.portal_role,
+            'portal_title': self.portal_title,
+            'portal_subtitle': self.portal_subtitle,
+            'portal_icon': self.portal_icon,
+        })
+        return context
+
+    def form_valid(self, form):
+        user = form.get_user()
+        if self.portal_role is not None:
+            role_matches = (
+                (user.role == User.Role.ADMIN or user.is_superuser)
+                if self.portal_role == User.Role.ADMIN
+                else (user.role == self.portal_role and not user.is_superuser)
+            )
+            if not role_matches:
+                form.add_error(
+                    None,
+                    f'Access denied for {self.portal_title}. '
+                    f'Your account is registered as {user.get_role_display()}. '
+                    f'Please use your matching portal on the homepage.',
+                )
+                return self.form_invalid(form)
+        return super().form_valid(form)
 
     def get_success_url(self):
         if getattr(self.request.user, 'must_change_password', False):

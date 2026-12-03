@@ -1,0 +1,171 @@
+{% extends 'base.html' %}
+
+{% block title %}Inventory Catalog | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Laboratory Inventory</h2>
+        <p class="text-muted small mb-0">
+            Physical equipment across {{ portal_department.name|default:"Dept. of Artificial Intelligence & Machine Learning" }}
+            &bull; Total Units: <strong class="text-navy">{{ total_physical_units }}</strong>
+            &bull; Available Units: <strong class="text-navy">{{ available_physical_units }}</strong>
+        </p>
+    </div>
+    {% if user.is_student %}
+        <a href="{% url 'maintenance:report_problem' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-exclamation-triangle me-1"></i>Report a Lab Problem
+        </a>
+    {% endif %}
+</div>
+
+<div class="drlms-card p-3 mb-4">
+    <form method="get" class="row g-2 align-items-end">
+        <div class="col-md-3">
+            <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
+            <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
+                <option value="">All Laboratories</option>
+                {% for lab in laboratories %}
+                    <option value="{{ lab.pk }}" {% if selected_laboratory == lab.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ lab.name }} (Room {{ lab.room_number }})
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label for="id_category" class="form-label small fw-semibold text-muted">Category</label>
+            <select id="id_category" name="category" class="form-select form-select-sm">
+                <option value="">All Categories</option>
+                {% for cat in categories %}
+                    <option value="{{ cat.pk }}" {% if selected_category == cat.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ cat.name }}
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label for="id_status" class="form-label small fw-semibold text-muted">Availability</label>
+            <select id="id_status" name="status" class="form-select form-select-sm">
+                <option value="">All Statuses</option>
+                {% for value, label in status_choices %}
+                    <option value="{{ value }}" {% if selected_status == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label for="id_q" class="form-label small fw-semibold text-muted">Search</label>
+            <input id="id_q" type="text" name="q" value="{{ search_query }}" class="form-control form-control-sm" placeholder="Name, brand, model, or tag...">
+        </div>
+        <div class="col-md-1">
+            <button type="submit" class="btn btn-sm drlms-btn-navy w-100 fw-semibold">Filter</button>
+        </div>
+    </form>
+</div>
+
+<div class="drlms-card mb-4">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-box-seam me-2 text-cyan-dark"></i>Physical Equipment Records</h6>
+        <span class="badge drlms-navy-badge">{{ resources|length }} entries</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Resource Name</th>
+                    <th>Category</th>
+                    <th>Brand</th>
+                    <th>Model</th>
+                    <th>Specifications</th>
+                    <th>Laboratory</th>
+                    <th>Qty (Avail / Total)</th>
+                    <th>Status / Condition</th>
+                    {% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}<th class="text-end">Manage</th>{% endif %}
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in resources %}
+                    <tr>
+                        <td>
+                            <div class="fw-semibold text-navy">{{ item.name }}</div>
+                            <small class="text-muted">{{ item.asset_tag }}</small>
+                        </td>
+                        <td class="small">{{ item.category.name }}</td>
+                        <td class="small">{{ item.brand|default:"&mdash;" }}</td>
+                        <td class="small">{{ item.model_number|default:"&mdash;" }}</td>
+                        <td class="small text-muted">{{ item.specifications_display }}</td>
+                        <td class="small">
+                            <div class="fw-semibold text-navy">{{ item.laboratory.name }}</div>
+                            <span class="text-muted">Room {{ item.laboratory.room_number }}</span>
+                        </td>
+                        <td class="fw-semibold text-navy">{{ item.available_quantity }} / {{ item.quantity }}</td>
+                        <td>
+                            {% if item.is_available %}
+                                <span class="badge bg-success badge-status">Available</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status">{{ item.get_status_display }}</span>
+                            {% endif %}
+                            <div class="small text-muted mt-1">{{ item.get_condition_display }}</div>
+                        </td>
+                        {% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}
+                            <td class="text-end">
+                                {% if user.is_admin_or_hod or user.is_superuser or item.laboratory.in_charge_id == user.id %}
+                                    <a href="{% url 'inventory:resource_manage' item.pk %}" class="btn btn-sm btn-outline-dark">Edit</a>
+                                {% else %}
+                                    <span class="text-muted small">&mdash;</span>
+                                {% endif %}
+                            </td>
+                        {% endif %}
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="{% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}9{% else %}8{% endif %}" class="text-center text-muted py-4 small">
+                            No physical equipment matches the selected filters.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="drlms-card">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-window-stack me-2 text-cyan-dark"></i>Installed Software (Tracked Separately)</h6>
+        <span class="badge bg-light text-dark border">{{ installed_software_list|length }} entries</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Software Name</th>
+                    <th>Version</th>
+                    <th>Laboratory</th>
+                    {% if can_view_software_licensing %}
+                        <th>License Type</th>
+                    {% endif %}
+                    <th>Notes</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for sw in installed_software_list %}
+                    <tr>
+                        <td class="fw-semibold text-navy">{{ sw.name }}</td>
+                        <td class="small">{{ sw.version|default:"&mdash;" }}</td>
+                        <td class="small">{{ sw.laboratory_name }} (Room {{ sw.laboratory_room }})</td>
+                        {% if can_view_software_licensing %}
+                            <td class="small">{{ sw.license_type|default:"&mdash;" }}</td>
+                        {% endif %}
+                        <td class="small text-muted">{{ sw.notes|default:"&mdash;" }}</td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="{% if can_view_software_licensing %}5{% else %}4{% endif %}" class="text-center text-muted py-3 small">
+                            No installed software records added yet. Software records do not affect physical asset counts.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,135 @@
+{% extends 'base.html' %}
+
+{% block title %}Lab Complaints &amp; Maintenance | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Lab Complaints &amp; Maintenance</h2>
+        <p class="text-muted small mb-0">
+            {% if user.is_admin_or_hod or user.is_superuser %}
+                Monitor laboratory problem reports and maintenance tickets across all laboratories.
+            {% else %}
+                Manage reported laboratory problems and maintenance tickets for your assigned laboratories.
+            {% endif %}
+        </p>
+    </div>
+    <a href="{% url 'dashboard' %}" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
+    </a>
+</div>
+
+<div class="drlms-card p-3 mb-4">
+    <form method="get" class="row g-2 align-items-end">
+        <div class="col-md-4">
+            <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
+            <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
+                <option value="">All Accessible Laboratories</option>
+                {% for lab in laboratories %}
+                    <option value="{{ lab.pk }}" {% if selected_laboratory == lab.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ lab.name }} (Room {{ lab.room_number }})
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label for="id_category" class="form-label small fw-semibold text-muted">Category</label>
+            <select id="id_category" name="category" class="form-select form-select-sm">
+                <option value="">All Categories</option>
+                {% for val, label in category_choices %}
+                    <option value="{{ val }}" {% if selected_category == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label for="id_status" class="form-label small fw-semibold text-muted">Status</label>
+            <select id="id_status" name="status" class="form-select form-select-sm">
+                <option value="">All Statuses</option>
+                {% for val, label in status_choices %}
+                    <option value="{{ val }}" {% if selected_status == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <button type="submit" class="btn btn-sm drlms-btn-navy w-100 fw-semibold">Filter</button>
+        </div>
+    </form>
+</div>
+
+<div class="drlms-card">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-wrench-adjustable me-2 text-cyan-dark"></i>Complaints &amp; Tickets</h6>
+        <span class="badge drlms-navy-badge">{{ tickets|length }} total</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Tracking ID</th>
+                    <th>Laboratory</th>
+                    <th>Category</th>
+                    <th>Equipment</th>
+                    <th>Problem</th>
+                    <th>Reported By</th>
+                    <th>Status</th>
+                    <th>Resolution Remarks</th>
+                    <th>Updated By</th>
+                    <th class="text-end">Action</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for ticket in tickets %}
+                    <tr>
+                        <td class="fw-semibold text-navy small">{{ ticket.ticket_number }}</td>
+                        <td class="small">
+                            {% if ticket.laboratory %}
+                                {{ ticket.laboratory.name }} ({{ ticket.laboratory.room_number }})
+                            {% elif ticket.resource %}
+                                {{ ticket.resource.laboratory.name }} ({{ ticket.resource.laboratory.room_number }})
+                            {% else %}&mdash;{% endif %}
+                        </td>
+                        <td class="small">{{ ticket.get_category_display }}</td>
+                        <td class="small">{{ ticket.resource.name|default:"General Facility" }}</td>
+                        <td>
+                            <div class="fw-semibold text-navy small">{{ ticket.title }}</div>
+                            <span class="text-muted small">{{ ticket.description|truncatechars:45 }}</span>
+                        </td>
+                        <td class="small">
+                            {% if ticket.reported_by %}
+                                {{ ticket.reported_by.university_id }}
+                            {% else %}&mdash;{% endif %}
+                        </td>
+                        <td>
+                            {% if ticket.status == 'RESOLVED' %}
+                                <span class="badge bg-success badge-status">{{ ticket.get_status_display }}</span>
+                            {% elif ticket.status == 'UNABLE_TO_RESOLVE' or ticket.status == 'SCRAPPED' %}
+                                <span class="badge bg-danger badge-status">{{ ticket.get_status_display }}</span>
+                            {% elif ticket.status == 'IN_PROGRESS' %}
+                                <span class="badge bg-info text-dark badge-status">{{ ticket.get_status_display }}</span>
+                            {% else %}
+                                <span class="badge bg-warning text-dark badge-status">{{ ticket.get_status_display }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="small text-muted">{{ ticket.resolution_remarks|default:"&mdash;"|truncatechars:45 }}</td>
+                        <td class="small text-muted">
+                            {% if ticket.updated_by %}
+                                {{ ticket.updated_by.get_full_name|default:ticket.updated_by.username }}
+                                {% if ticket.status_updated_at %}<br>{{ ticket.status_updated_at|date:"d M Y H:i" }}{% endif %}
+                            {% else %}&mdash;{% endif %}
+                        </td>
+                        <td class="text-end">
+                            <a href="{% url 'maintenance:ticket_detail' ticket.pk %}" class="btn btn-sm btn-outline-dark">
+                                {% if user.is_lab_incharge %}Manage{% else %}View{% endif %}
+                            </a>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="10" class="text-center text-muted py-4 small">No laboratory complaints or maintenance tickets recorded.</td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

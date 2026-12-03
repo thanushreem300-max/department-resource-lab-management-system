@@ -12,9 +12,17 @@
             &bull; {% if user.department %}{{ user.department.name }}{% else %}Dept. of Artificial Intelligence &amp; Machine Learning{% endif %}
         </p>
     </div>
-    <a href="{% url 'departments:managed_labs' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
-        <i class="bi bi-building-gear me-1"></i>Manage Assigned Labs
-    </a>
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{% url 'departments:managed_labs' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-building-gear me-1"></i>Manage Assigned Labs
+        </a>
+        <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-box-seam me-1"></i>Inventory
+        </a>
+        <a href="{% url 'maintenance:ticket_list' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-wrench-adjustable me-1"></i>Lab Complaints ({{ open_tickets_count }})
+        </a>
+    </div>
 </div>
 
 <div class="row g-3 mb-4">
