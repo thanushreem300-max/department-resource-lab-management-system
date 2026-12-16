@@ -1,12 +1,14 @@
 import threading
 
-from django.core.exceptions import ValidationError
+from django.contrib.auth.models import AnonymousUser
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, connections, transaction
 from django.db.models import ProtectedError
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 
+from apps.core.models import AuditLog
 from apps.departments.models import Laboratory
 from apps.inventory.models import Resource, ResourceCategory
 from apps.users.models import User
@@ -18,6 +20,16 @@ from apps.workstations.models import (
     normalize_software_key,
     normalize_software_name,
     normalize_whitespace,
+)
+from apps.workstations.services import (
+    ComplianceReason,
+    ComplianceState,
+    compute_workstation_compliance,
+    confirm_workstation_os,
+    evaluate_historical_compliance,
+    generate_verification_checklist,
+    is_requirement_applicable,
+    record_workstation_verification,
 )
 
 
@@ -998,3 +1010,579 @@ class WorkstationCapacityConcurrencyTests(TransactionTestCase):
         self.single_desktop.refresh_from_db()
         self.assertEqual(self.single_desktop.quantity, 1)
         self.assertEqual(self.single_desktop.available_quantity, 1)
+
+
+class WorkstationServicesAndComplianceTests(TestCase):
+    def setUp(self):
+        call_command('seed_aiml_inventory')
+        self.lab_a = Laboratory.objects.get(room_number='721A')
+        self.lab_b = Laboratory.objects.get(room_number='721B')
+        self.res_a1 = Resource.objects.get(asset_tag='BIT-AIML-721A-01')
+        self.res_a2 = Resource.objects.get(asset_tag='BIT-AIML-721A-02')
+        self.res_b1 = Resource.objects.get(asset_tag='BIT-AIML-721B-01')
+
+        self.incharge_a = User.objects.create_user(
+            username='svc_incharge_a',
+            email='svc_incharge_a@college.edu',
+            university_id='STF-SVC-01',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            must_change_password=False,
+        )
+        self.lab_a.in_charge = self.incharge_a
+        self.lab_a.save(update_fields=['in_charge'])
+
+        self.incharge_b = User.objects.create_user(
+            username='svc_incharge_b',
+            email='svc_incharge_b@college.edu',
+            university_id='STF-SVC-02',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            must_change_password=False,
+        )
+        self.lab_b.in_charge = self.incharge_b
+        self.lab_b.save(update_fields=['in_charge'])
+
+        self.admin = User.objects.create_user(
+            username='svc_admin',
+            email='svc_admin@college.edu',
+            university_id='ADM-SVC-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            must_change_password=False,
+        )
+        self.superuser = User.objects.create_superuser(
+            username='svc_super',
+            email='svc_super@college.edu',
+            university_id='SUP-SVC-01',
+            password='Password123!',
+        )
+        self.faculty = User.objects.create_user(
+            username='svc_faculty',
+            email='svc_faculty@college.edu',
+            university_id='FAC-SVC-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            must_change_password=False,
+        )
+        self.student = User.objects.create_user(
+            username='svc_student',
+            email='svc_student@college.edu',
+            university_id='1BI22AI150',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            must_change_password=False,
+        )
+
+        self.ws_a = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-SVC-01',
+        )
+        self.ws_a_other_res = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a2,
+            code='721A-SVC-32',
+        )
+        self.ws_b = Workstation.objects.create(
+            laboratory=self.lab_b,
+            resource=self.res_b1,
+            code='721B-SVC-01',
+        )
+
+    def test_authorization_enforced_for_os_confirmation_and_verification(self):
+        # Assigned Lab In-Charge, Admin, and Superuser allowed
+        ws = confirm_workstation_os(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+        )
+        self.assertEqual(ws.os_family, Workstation.OSFamily.WINDOWS)
+
+        confirm_workstation_os(
+            workstation=self.ws_b,
+            actor=self.admin,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+        )
+        confirm_workstation_os(
+            workstation=self.ws_b,
+            actor=self.superuser,
+            confirmed_os_family=Workstation.OSFamily.DUAL_BOOT,
+        )
+
+        # Unauthorized actors denied on OS confirmation and verification
+        inactive_admin = User.objects.create_user(
+            username='svc_inactive_admin',
+            email='svc_inactive_admin@college.edu',
+            university_id='ADM-INACT-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            is_active=False,
+            must_change_password=False,
+        )
+        for bad_actor in (
+            None,
+            AnonymousUser(),
+            self.student,
+            self.faculty,
+            self.incharge_b,
+            inactive_admin,
+        ):
+            with self.assertRaises(PermissionDenied):
+                confirm_workstation_os(
+                    workstation=self.ws_a,
+                    actor=bad_actor,
+                    confirmed_os_family=Workstation.OSFamily.LINUX,
+                )
+            with self.assertRaises(PermissionDenied):
+                record_workstation_verification(
+                    workstation=self.ws_a,
+                    actor=bad_actor,
+                    confirmed_os_family=Workstation.OSFamily.LINUX,
+                    submitted_items=[],
+                )
+
+    def test_os_confirmation_audit_logging_noop_skip_and_atomic_rollback(self):
+        initial_audit_count = AuditLog.objects.count()
+
+        # Confirm OS from UNSPECIFIED -> WINDOWS logs exact AuditLog entry
+        confirm_workstation_os(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+        )
+        self.assertEqual(AuditLog.objects.count(), initial_audit_count + 1)
+        entry = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(entry.actor, self.incharge_a)
+        self.assertEqual(entry.action, AuditLog.AuditAction.UPDATE)
+        self.assertEqual(entry.target_model, 'Workstation')
+        self.assertEqual(entry.target_object_id, str(self.ws_a.pk))
+        self.assertEqual(
+            entry.changes,
+            {
+                'workstation_code': '721A-SVC-01',
+                'previous_os': Workstation.OSFamily.UNSPECIFIED,
+                'new_os': Workstation.OSFamily.WINDOWS,
+            },
+        )
+
+        # Re-confirming identical OS does not add a duplicate AuditLog entry
+        confirm_workstation_os(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+        )
+        self.assertEqual(AuditLog.objects.count(), initial_audit_count + 1)
+
+        # Failed verification rolls back BOTH OS update and AuditLog entry atomically
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_b,
+            software_name='Anaconda 3',
+            is_mandatory=True,
+        )
+        audit_before_fail = AuditLog.objects.count()
+        verif_before_fail = WorkstationVerification.objects.count()
+        with self.assertRaises(ValidationError):
+            record_workstation_verification(
+                workstation=self.ws_b,
+                actor=self.incharge_b,
+                confirmed_os_family=Workstation.OSFamily.LINUX,
+                submitted_items=[],  # missing required Anaconda 3
+            )
+        self.ws_b.refresh_from_db()
+        self.assertEqual(self.ws_b.os_family, Workstation.OSFamily.UNSPECIFIED)
+        self.assertEqual(AuditLog.objects.count(), audit_before_fail)
+        self.assertEqual(WorkstationVerification.objects.count(), verif_before_fail)
+
+        # Decommissioned workstation rejected
+        self.ws_b.status = Workstation.OperationalStatus.DECOMMISSIONED
+        self.ws_b.save()
+        with self.assertRaises(ValidationError):
+            confirm_workstation_os(
+                workstation=self.ws_b,
+                actor=self.admin,
+                confirmed_os_family=Workstation.OSFamily.LINUX,
+            )
+
+    def test_server_checklist_generation_scoping_and_applicability(self):
+        req_any = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            is_mandatory=True,
+        )
+        req_win_opt = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            software_name='Tableau',
+            expected_version='2024.2',
+            is_mandatory=False,
+        )
+        req_linux = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.LINUX,
+            software_name='GCC Toolchain',
+            is_mandatory=True,
+        )
+        req_res2_only = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_resource=self.res_a2,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='Power BI Desktop',
+            is_mandatory=True,
+        )
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            software_name='Retired Software',
+            is_active=False,
+        )
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_b,
+            software_name='Keil',
+            is_mandatory=True,
+        )
+
+        # UNSPECIFIED rejected by checklist generator and OS-specific applicability
+        with self.assertRaises(ValidationError):
+            generate_verification_checklist(self.ws_a, confirmed_os_family=Workstation.OSFamily.UNSPECIFIED)
+        self.assertFalse(is_requirement_applicable(req_win_opt, self.ws_a))
+        self.assertTrue(is_requirement_applicable(req_any, self.ws_a))
+
+        # WINDOWS checklist for ws_a (res_a1): includes Anaconda + optional Tableau; excludes Linux, res_a2, retired, lab_b
+        win_list = generate_verification_checklist(self.ws_a, confirmed_os_family=Workstation.OSFamily.WINDOWS)
+        self.assertEqual([r.pk for r in win_list], [req_any.pk, req_win_opt.pk])
+
+        # LINUX checklist for ws_a (res_a1): includes Anaconda + GCC Toolchain
+        linux_list = generate_verification_checklist(self.ws_a, confirmed_os_family=Workstation.OSFamily.LINUX)
+        self.assertEqual([r.pk for r in linux_list], [req_any.pk, req_linux.pk])
+
+        # DUAL_BOOT checklist for ws_a_other_res (res_a2): includes ANY, WINDOWS, LINUX, and res_a2-scoped req
+        dual_list = generate_verification_checklist(
+            self.ws_a_other_res,
+            confirmed_os_family=Workstation.OSFamily.DUAL_BOOT,
+        )
+        self.assertEqual(
+            {r.pk for r in dual_list},
+            {req_any.pk, req_linux.pk, req_res2_only.pk, req_win_opt.pk},
+        )
+
+    def test_strict_submitted_checklist_validation(self):
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            is_mandatory=True,
+        )
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            software_name='Tableau',
+            is_mandatory=False,
+        )
+        req_linux = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.LINUX,
+            software_name='GCC Toolchain',
+            is_mandatory=True,
+        )
+
+        # Missing mandatory item rejected
+        with self.assertRaises(ValidationError):
+            record_workstation_verification(
+                workstation=self.ws_a,
+                actor=self.incharge_a,
+                confirmed_os_family=Workstation.OSFamily.WINDOWS,
+                submitted_items=[
+                    {'software_name': 'Tableau', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+                ],
+            )
+
+        # Missing optional item rejected
+        with self.assertRaises(ValidationError):
+            record_workstation_verification(
+                workstation=self.ws_a,
+                actor=self.incharge_a,
+                confirmed_os_family=Workstation.OSFamily.WINDOWS,
+                submitted_items=[
+                    {'software_name': 'Anaconda 3', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+                ],
+            )
+
+        # Duplicate normalized names rejected
+        with self.assertRaises(ValidationError):
+            record_workstation_verification(
+                workstation=self.ws_a,
+                actor=self.incharge_a,
+                confirmed_os_family=Workstation.OSFamily.WINDOWS,
+                submitted_items=[
+                    {'software_name': 'Anaconda 3', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+                    {'software_name': '  anaconda   3  ', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+                    {'software_name': 'Tableau', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+                ],
+            )
+
+        # Extra / inapplicable item rejected even if browser injects an unrelated requirement_id
+        with self.assertRaises(ValidationError):
+            record_workstation_verification(
+                workstation=self.ws_a,
+                actor=self.incharge_a,
+                confirmed_os_family=Workstation.OSFamily.WINDOWS,
+                submitted_items=[
+                    {'software_name': 'Anaconda 3', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+                    {'software_name': 'Tableau', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+                    {
+                        'requirement_id': str(req_linux.pk),
+                        'software_name': 'GCC Toolchain',
+                        'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                    },
+                ],
+            )
+
+        # Invalid CheckResult rejected
+        with self.assertRaises(ValidationError):
+            record_workstation_verification(
+                workstation=self.ws_a,
+                actor=self.incharge_a,
+                confirmed_os_family=Workstation.OSFamily.WINDOWS,
+                submitted_items=[
+                    {'software_name': 'Anaconda 3', 'result': 'NOT_APPLICABLE'},
+                    {'software_name': 'Tableau', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+                ],
+            )
+
+        # Whitespace and case-insensitive normalization succeeds and stores canonical snapshot names
+        verif = record_workstation_verification(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': '  anaconda   3  ',
+                    'installed_version': '  5.2.0  ',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                },
+                {
+                    'software_name': '  TABLEAU ',
+                    'result': SoftwareVerificationItem.CheckResult.MISSING,
+                },
+            ],
+        )
+        self.assertEqual(verif.overall_result, WorkstationVerification.HistoricalResult.COMPLIANT)
+        self.assertEqual(verif.os_family_snapshot, Workstation.OSFamily.WINDOWS)
+        names = set(verif.items.values_list('software_name_snapshot', flat=True))
+        self.assertEqual(names, {'Anaconda 3', 'Tableau'})
+
+    def test_current_compliance_states_reason_codes_and_unresolved_os_scenario(self):
+        # 1. Zero mandatory requirements -> NOT_CONFIGURED / NO_REQUIREMENTS
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            software_name='Optional Tool',
+            is_mandatory=False,
+        )
+        res_no_req = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_no_req.state, ComplianceState.NOT_CONFIGURED)
+        self.assertEqual(res_no_req.reason_code, ComplianceReason.NO_REQUIREMENTS)
+
+        # 2. Only ANY mandatory requirement + UNSPECIFIED OS -> NOT_YET_VERIFIED / NO_VERIFICATION
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            is_mandatory=True,
+        )
+        res_unverified = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_unverified.state, ComplianceState.NOT_YET_VERIFIED)
+        self.assertEqual(res_unverified.reason_code, ComplianceReason.NO_VERIFICATION)
+
+        # Record Anaconda as installed before Keil is added, or test UNSPECIFIED OS with Keil WINDOWS:
+        # 3. Critical scenario: Anaconda (ANY, mandatory, INSTALLED) + Keil (WINDOWS, mandatory) + OS UNSPECIFIED
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_b,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            is_mandatory=True,
+        )
+        # First verify Anaconda on ws_b only while Keil isn't there yet? Instead create a historical verification
+        # item and check both historical evaluator & current compliance with ws_b OS reset to UNSPECIFIED:
+        hist_state, hist_reason = evaluate_historical_compliance(
+            os_family_snapshot=Workstation.OSFamily.UNSPECIFIED,
+            items=[
+                {'is_mandatory_snapshot': True, 'result': SoftwareVerificationItem.CheckResult.INSTALLED}
+            ],
+            has_os_scoped_mandatory=True,
+        )
+        self.assertEqual(hist_state, ComplianceState.NOT_CONFIGURED)
+        self.assertEqual(hist_reason, ComplianceReason.OS_NOT_RECORDED)
+
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            software_name='Keil',
+            is_mandatory=True,
+        )
+        res_unresolved = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_unresolved.state, ComplianceState.NOT_CONFIGURED)
+        self.assertEqual(res_unresolved.reason_code, ComplianceReason.OS_NOT_RECORDED)
+        self.assertNotEqual(res_unresolved.state, ComplianceState.COMPLIANT)
+
+        # Even if a WorkstationVerification existed for ws_a with Anaconda INSTALLED, adding Keil while
+        # ws_a.os_family is UNSPECIFIED still yields NOT_CONFIGURED / OS_NOT_RECORDED
+        # (test directly via compute_workstation_compliance on confirmed LINUX -> COMPLIANT, then UNSPECIFIED -> OS_NOT_RECORDED)
+        verif_linux = record_workstation_verification(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+            submitted_items=[
+                {'software_name': 'Anaconda 3', 'installed_version': '5.2.0', 'result': 'INSTALLED'},
+                {'software_name': 'Optional Tool', 'result': 'MISSING'},
+            ],
+        )
+        self.assertEqual(verif_linux.overall_result, WorkstationVerification.HistoricalResult.COMPLIANT)
+        res_linux = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_linux.state, ComplianceState.COMPLIANT)
+        self.assertEqual(res_linux.reason_code, ComplianceReason.ALL_REQUIREMENTS_SATISFIED)
+
+        # Confirming OS back to UNSPECIFIED directly on ws_a (simulating unconfirmed record) still blocks COMPLIANT
+        Workstation.objects.filter(pk=self.ws_a.pk).update(os_family=Workstation.OSFamily.UNSPECIFIED)
+        self.ws_a.refresh_from_db()
+        res_still_blocked = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_still_blocked.state, ComplianceState.NOT_CONFIGURED)
+        self.assertEqual(res_still_blocked.reason_code, ComplianceReason.OS_NOT_RECORDED)
+
+        # Confirm LINUX workstation in lab_b where ONLY WINDOWS mandatory requirement exists -> NO_REQUIREMENTS
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_b,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            software_name='Keil',
+            is_mandatory=True,
+        )
+        # Deactivate Anaconda in lab_b so only WINDOWS Keil remains in lab_b
+        SoftwareRequirement.objects.filter(laboratory=self.lab_b, software_name='Anaconda 3').update(is_active=False)
+        confirm_workstation_os(
+            workstation=self.ws_b,
+            actor=self.incharge_b,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+        )
+        res_b_linux = compute_workstation_compliance(self.ws_b)
+        self.assertEqual(res_b_linux.state, ComplianceState.NOT_CONFIGURED)
+        self.assertEqual(res_b_linux.reason_code, ComplianceReason.NO_REQUIREMENTS)
+
+    def test_compliance_unsatisfied_transitions_version_bumps_and_historical_preservation(self):
+        req_anaconda = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            is_mandatory=True,
+        )
+        req_opt = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='Tableau',
+            is_mandatory=False,
+        )
+
+        # 1. OUTDATED mandatory -> NON_COMPLIANT (v1)
+        v1 = record_workstation_verification(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {'software_name': 'Anaconda 3', 'result': SoftwareVerificationItem.CheckResult.OUTDATED},
+                {'software_name': 'Tableau', 'result': SoftwareVerificationItem.CheckResult.MISSING},
+            ],
+        )
+        self.assertEqual(v1.overall_result, WorkstationVerification.HistoricalResult.NON_COMPLIANT)
+        self.assertEqual(compute_workstation_compliance(self.ws_a).state, ComplianceState.NON_COMPLIANT)
+
+        # 2. Second verification (v2) with INSTALLED mandatory + NOT_CHECKED optional -> COMPLIANT; v1 untouched
+        v2 = record_workstation_verification(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': 'Anaconda 3',
+                    'installed_version': '5.2.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                },
+                {'software_name': 'Tableau', 'result': SoftwareVerificationItem.CheckResult.NOT_CHECKED},
+            ],
+        )
+        v1.refresh_from_db()
+        self.assertEqual(v1.overall_result, WorkstationVerification.HistoricalResult.NON_COMPLIANT)
+        self.assertEqual(v2.overall_result, WorkstationVerification.HistoricalResult.COMPLIANT)
+        res_v2 = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_v2.state, ComplianceState.COMPLIANT)
+        self.assertEqual(res_v2.latest_verification.pk, v2.pk)
+
+        # 3. Changing expected_version makes current compliance NON_COMPLIANT without altering v2 snapshot
+        req_anaconda.expected_version = '2024.10'
+        req_anaconda.save()
+        res_ver_bump = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_ver_bump.state, ComplianceState.NON_COMPLIANT)
+        self.assertEqual(res_ver_bump.reason_code, ComplianceReason.REQUIREMENTS_UNSATISFIED)
+        self.assertEqual(res_ver_bump.unsatisfied_requirements, ('Anaconda 3',))
+        v2.refresh_from_db()
+        self.assertEqual(v2.overall_result, WorkstationVerification.HistoricalResult.COMPLIANT)
+        self.assertEqual(
+            v2.items.get(software_name_snapshot='Anaconda 3').expected_version_snapshot,
+            '5.2.0',
+        )
+
+        # 4. Retiring req_anaconda + replacing with matching active 5.2.0 restores compliance,
+        #    while adding a new mandatory requirement (MongoDB) omitted from v2 marks NON_COMPLIANT
+        req_anaconda.is_active = False
+        req_anaconda.save()
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            is_mandatory=True,
+        )
+        self.assertEqual(compute_workstation_compliance(self.ws_a).state, ComplianceState.COMPLIANT)
+
+        req_mongo = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='MongoDB',
+            is_mandatory=True,
+        )
+        res_new_req = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_new_req.state, ComplianceState.NON_COMPLIANT)
+        self.assertEqual(res_new_req.unsatisfied_requirements, ('MongoDB',))
+
+        # Retiring MongoDB removes it from current compliance
+        req_mongo.is_active = False
+        req_mongo.save()
+        self.assertEqual(compute_workstation_compliance(self.ws_a).state, ComplianceState.COMPLIANT)
+
+        # 5. Changing workstation OS after v2 without re-verification makes current compliance NON_COMPLIANT
+        confirm_workstation_os(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.DUAL_BOOT,
+        )
+        res_os_changed = compute_workstation_compliance(self.ws_a)
+        self.assertEqual(res_os_changed.state, ComplianceState.NON_COMPLIANT)
+        self.assertEqual(res_os_changed.reason_code, ComplianceReason.REQUIREMENTS_UNSATISFIED)
+
+        # 6. Historical evaluator distinguishes empty mandatory checklist from NO_VERIFICATION and rejects invalid values
+        self.assertEqual(
+            evaluate_historical_compliance(os_family_snapshot=Workstation.OSFamily.WINDOWS, items=[]),
+            (ComplianceState.NOT_CONFIGURED, ComplianceReason.NO_REQUIREMENTS),
+        )
+        self.assertEqual(
+            evaluate_historical_compliance(
+                os_family_snapshot=Workstation.OSFamily.WINDOWS,
+                items=[{'is_mandatory_snapshot': True, 'result': 'UNEXPECTED'}],
+            ),
+            (ComplianceState.NON_COMPLIANT, ComplianceReason.REQUIREMENTS_UNSATISFIED),
+        )
+        req_opt.is_mandatory = True
+        req_opt.save()
+        v2.refresh_from_db()
+        self.assertFalse(v2.items.get(software_name_snapshot='Tableau').is_mandatory_snapshot)
