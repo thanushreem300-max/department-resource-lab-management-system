@@ -47,6 +47,7 @@ INSTALLED_APPS = [
     'apps.inventory.apps.InventoryConfig',
     'apps.requests.apps.RequestsConfig',
     'apps.maintenance.apps.MaintenanceConfig',
+    'apps.workstations.apps.WorkstationsConfig',
 ]
 
 # Custom User Model (Must be set before initial migrations)
