@@ -1,3 +1,5 @@
+import json
+import re
 import threading
 
 from django.contrib.auth.models import AnonymousUser
@@ -9,9 +11,10 @@ from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 
 from apps.core.models import AuditLog
-from apps.departments.models import Laboratory
+from apps.departments.models import Department, Laboratory
 from apps.inventory.models import Resource, ResourceCategory
 from apps.users.models import User
+from apps.workstations.forms import WorkstationStatusForm, WorkstationUpdateForm
 from apps.workstations.models import (
     SoftwareRequirement,
     SoftwareVerificationItem,
@@ -1586,3 +1589,1034 @@ class WorkstationServicesAndComplianceTests(TestCase):
         req_opt.save()
         v2.refresh_from_db()
         self.assertFalse(v2.items.get(software_name_snapshot='Tableau').is_mandatory_snapshot)
+
+
+class WorkstationWebViewsAndFormsTests(TestCase):
+    def setUp(self):
+        call_command('seed_aiml_inventory')
+        self.dept_aiml = Department.objects.get(code='AIML')
+        self.lab_a = Laboratory.objects.get(room_number='721A')
+        self.lab_b = Laboratory.objects.get(room_number='721B')
+        self.desktop_cat = ResourceCategory.objects.get(slug='computer-equipment')
+        self.consumable_cat = ResourceCategory.objects.create(
+            name='Web Test Cables',
+            slug='web-test-cables',
+            is_consumable=True,
+        )
+
+        self.dept_other = Department.objects.create(
+            name='Department of Computer Science & Engineering',
+            code='CSE',
+        )
+        self.lab_other_dept = Laboratory.objects.create(
+            department=self.dept_other,
+            name='CSE Systems Lab',
+            code='CSE-LAB-101',
+            building='Main Block',
+            room_number='101',
+            seating_capacity=20,
+            total_workstations=20,
+            is_active=True,
+        )
+
+        self.res_a1 = Resource.objects.get(asset_tag='BIT-AIML-721A-01')
+        self.desktop_b = Resource.objects.get(asset_tag='BIT-AIML-721B-02')
+        self.projector_a = Resource.objects.get(asset_tag='BIT-AIML-721A-03')
+
+        self.small_desktop_a = Resource.objects.create(
+            asset_tag='WEB-721A-PC-PAIR',
+            name='Desktop Computer',
+            category=self.desktop_cat,
+            laboratory=self.lab_a,
+            brand='Dell',
+            model_number='OptiPlex 5090',
+            quantity=2,
+            available_quantity=2,
+            storage_location='Room 721A',
+        )
+        self.unbranded_desktop_a = Resource.objects.create(
+            asset_tag='WEB-721A-UNBRANDED',
+            name='Desktop Computer',
+            category=self.desktop_cat,
+            laboratory=self.lab_a,
+            brand='',
+            model_number='',
+            brand_model='',
+            quantity=3,
+            available_quantity=3,
+            storage_location='Room 721A',
+        )
+        self.desktop_other_dept = Resource.objects.create(
+            asset_tag='CSE-101-PC-01',
+            name='Desktop Computer',
+            category=self.desktop_cat,
+            laboratory=self.lab_other_dept,
+            quantity=5,
+            available_quantity=5,
+            storage_location='Room 101',
+        )
+        self.consumable_res_a = Resource(
+            asset_tag='WEB-721A-CONS-01',
+            name='LAN Patch Cord',
+            category=self.consumable_cat,
+            laboratory=self.lab_a,
+            quantity=10,
+            available_quantity=10,
+            storage_location='Room 721A',
+        )
+        self.consumable_res_a.save()
+
+        self.incharge_a = User.objects.create_user(
+            username='web_incharge_a',
+            email='web_incharge_a@college.edu',
+            university_id='STF-WEB-01',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.lab_a.in_charge = self.incharge_a
+        self.lab_a.save(update_fields=['in_charge'])
+
+        self.incharge_b = User.objects.create_user(
+            username='web_incharge_b',
+            email='web_incharge_b@college.edu',
+            university_id='STF-WEB-02',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.lab_b.in_charge = self.incharge_b
+        self.lab_b.save(update_fields=['in_charge'])
+
+        self.admin = User.objects.create_user(
+            username='web_admin',
+            email='web_admin@college.edu',
+            university_id='ADM-WEB-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.superuser = User.objects.create_superuser(
+            username='web_superuser',
+            email='web_superuser@college.edu',
+            university_id='SUP-WEB-01',
+            password='Password123!',
+        )
+        self.faculty_aiml = User.objects.create_user(
+            username='web_faculty_aiml',
+            email='web_faculty_aiml@college.edu',
+            university_id='FAC-WEB-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.faculty_hod = User.objects.create_user(
+            username='web_faculty_hod',
+            email='web_faculty_hod@college.edu',
+            university_id='FAC-HOD-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.dept_aiml.hod = self.faculty_hod
+        self.dept_aiml.save(update_fields=['hod'])
+
+        self.faculty_no_dept = User.objects.create_user(
+            username='web_faculty_nodept',
+            email='web_faculty_nodept@college.edu',
+            university_id='FAC-NONE-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=None,
+            must_change_password=False,
+        )
+        self.student = User.objects.create_user(
+            username='web_student',
+            email='web_student@college.edu',
+            university_id='1BI22AI201',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+
+        self.ws_a = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-WEB-01',
+            hostname='secret-host-721a.internal',
+            ip_address='10.200.72.55',
+            seat_location='Row 1 Seat 1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        self.ws_b = Workstation.objects.create(
+            laboratory=self.lab_b,
+            resource=self.desktop_b,
+            code='721B-WEB-01',
+            hostname='host-721b.internal',
+            ip_address='10.200.72.99',
+            seat_location='Row 2 Seat 3',
+            status=Workstation.OperationalStatus.UNKNOWN,
+        )
+        self.ws_other_dept = Workstation.objects.create(
+            laboratory=self.lab_other_dept,
+            resource=self.desktop_other_dept,
+            code='CSE-101-PC-01',
+        )
+
+    def _extract_resources_json(self, response):
+        html = response.content.decode('utf-8')
+        match = re.search(
+            r'<script id="workstation-resources-data" type="application/json">(.*?)</script>',
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "Expected json_script payload 'workstation-resources-data' in HTML.")
+        return json.loads(match.group(1))
+
+    def test_role_and_url_permission_matrix_and_auth_redirects(self):
+        list_url = reverse('workstations:workstation_list')
+        create_url = reverse('workstations:workstation_create')
+        detail_a_url = reverse('workstations:workstation_detail', args=[self.ws_a.pk])
+        edit_a_url = reverse('workstations:workstation_edit', args=[self.ws_a.pk])
+        status_a_url = reverse('workstations:workstation_status', args=[self.ws_a.pk])
+        detail_b_url = reverse('workstations:workstation_detail', args=[self.ws_b.pk])
+        edit_b_url = reverse('workstations:workstation_edit', args=[self.ws_b.pk])
+        status_b_url = reverse('workstations:workstation_status', args=[self.ws_b.pk])
+
+        all_urls = (list_url, create_url, detail_a_url, edit_a_url, status_a_url)
+
+        # Anonymous users redirect to login on GET and POST
+        self.client.logout()
+        login_url = reverse('users:login')
+        for url in all_urls:
+            resp = self.client.get(url)
+            self.assertRedirects(resp, f"{login_url}?next={url}")
+        for write_url in (create_url, edit_a_url, status_a_url):
+            resp = self.client.post(write_url, {})
+            self.assertRedirects(resp, f"{login_url}?next={write_url}")
+
+        # Users with must_change_password=True redirect to password change and do not see sidebar link
+        pw_change_url = reverse('users:password_change')
+        for user_obj in (self.admin, self.incharge_a, self.faculty_aiml):
+            user_obj.must_change_password = True
+            user_obj.save(update_fields=['must_change_password'])
+            self.client.force_login(user_obj)
+            for url in all_urls:
+                self.assertRedirects(self.client.get(url), pw_change_url, fetch_redirect_response=False)
+            pw_page = self.client.get(pw_change_url)
+            self.assertEqual(pw_page.status_code, 200)
+            self.assertNotContains(pw_page, f'href="{list_url}"')
+            user_obj.must_change_password = False
+            user_obj.save(update_fields=['must_change_password'])
+
+        # Student: 403 on all 5 URLs and sidebar link hidden
+        self.client.force_login(self.student)
+        for url in all_urls:
+            self.assertEqual(self.client.get(url).status_code, 403)
+        for write_url in (create_url, edit_a_url, status_a_url):
+            self.assertEqual(self.client.post(write_url, {}).status_code, 403)
+        student_dash = self.client.get(reverse('core:student_dashboard'))
+        self.assertEqual(student_dash.status_code, 200)
+        self.assertNotContains(student_dash, f'href="{list_url}"')
+
+        # Faculty: list and same-department detail allowed; create/edit/status denied; cross-dept detail 404
+        self.client.force_login(self.faculty_aiml)
+        faculty_list = self.client.get(list_url)
+        self.assertEqual(faculty_list.status_code, 200)
+        self.assertContains(faculty_list, f'href="{list_url}"')
+        self.assertEqual(self.client.get(detail_a_url).status_code, 200)
+        self.assertEqual(
+            self.client.get(reverse('workstations:workstation_detail', args=[self.ws_other_dept.pk])).status_code,
+            404,
+        )
+        for denied_url in (create_url, edit_a_url, status_a_url):
+            self.assertEqual(self.client.get(denied_url).status_code, 403)
+            self.assertEqual(self.client.post(denied_url, {}).status_code, 403)
+
+        # Assigned Lab In-Charge: Lab A allowed; Lab B denied
+        self.client.force_login(self.incharge_a)
+        for allowed_url in all_urls:
+            resp = self.client.get(allowed_url)
+            self.assertEqual(resp.status_code, 200)
+        self.assertContains(self.client.get(list_url), f'href="{list_url}"')
+        for lab_b_url in (detail_b_url, edit_b_url, status_b_url):
+            self.assertEqual(self.client.get(lab_b_url).status_code, 404)
+
+        # Unassigned Lab In-Charge for Lab A (assigned to Lab B): Lab A denied
+        self.client.force_login(self.incharge_b)
+        for lab_a_url in (detail_a_url, edit_a_url, status_a_url):
+            self.assertEqual(self.client.get(lab_a_url).status_code, 404)
+
+        # Admin and superuser: all 5 URLs permitted across both labs
+        for privileged_user in (self.admin, self.superuser):
+            self.client.force_login(privileged_user)
+            for url in (list_url, create_url, detail_a_url, edit_a_url, status_a_url, detail_b_url, edit_b_url, status_b_url):
+                self.assertEqual(self.client.get(url).status_code, 200)
+
+    def test_cross_lab_object_access_idor_and_audit_isolation(self):
+        self.client.force_login(self.incharge_a)
+        audit_before = AuditLog.objects.count()
+        ws_b_before = (
+            self.ws_b.code,
+            self.ws_b.hostname,
+            self.ws_b.ip_address,
+            self.ws_b.seat_location,
+            self.ws_b.status,
+            self.ws_b.os_family,
+            self.ws_b.laboratory_id,
+            self.ws_b.resource_id,
+        )
+
+        # Cross-lab GETs denied
+        self.assertEqual(
+            self.client.get(reverse('workstations:workstation_detail', args=[self.ws_b.pk])).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(reverse('workstations:workstation_edit', args=[self.ws_b.pk])).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(reverse('workstations:workstation_status', args=[self.ws_b.pk])).status_code,
+            404,
+        )
+
+        # Forged cross-lab edit and status POSTs denied without DB or AuditLog mutation
+        edit_resp = self.client.post(
+            reverse('workstations:workstation_edit', args=[self.ws_b.pk]),
+            {
+                'code': '721B-HIJACKED',
+                'hostname': 'hijacked-host',
+                'ip_address': '10.9.9.9',
+                'seat_location': 'Hijacked Seat',
+            },
+        )
+        self.assertEqual(edit_resp.status_code, 404)
+
+        status_resp = self.client.post(
+            reverse('workstations:workstation_status', args=[self.ws_b.pk]),
+            {
+                'status': Workstation.OperationalStatus.DECOMMISSIONED,
+                'audit_reason': 'Unauthorized decommission attempt',
+            },
+        )
+        self.assertEqual(status_resp.status_code, 404)
+
+        # Cross-lab registration POST by Lab-In-Charge A rejected
+        create_resp = self.client.post(
+            reverse('workstations:workstation_create'),
+            {
+                'laboratory': str(self.lab_b.pk),
+                'resource': str(self.desktop_b.pk),
+                'code': '721B-FORGED-REG',
+                'status': Workstation.OperationalStatus.UNKNOWN,
+            },
+        )
+        self.assertEqual(create_resp.status_code, 200)
+        self.assertFalse(Workstation.objects.filter(code='721B-FORGED-REG').exists())
+
+        self.ws_b.refresh_from_db()
+        self.assertEqual(
+            (
+                self.ws_b.code,
+                self.ws_b.hostname,
+                self.ws_b.ip_address,
+                self.ws_b.seat_location,
+                self.ws_b.status,
+                self.ws_b.os_family,
+                self.ws_b.laboratory_id,
+                self.ws_b.resource_id,
+            ),
+            ws_b_before,
+        )
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+    def test_forged_input_and_invalid_resource_categories_rejected(self):
+        self.client.force_login(self.admin)
+
+        # 1. Inject os_family into registration POST -> must remain UNSPECIFIED
+        reg_resp = self.client.post(
+            reverse('workstations:workstation_create'),
+            {
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.res_a1.pk),
+                'code': '721A-OS-INJ',
+                'hostname': 'host-os-inj',
+                'ip_address': '10.200.72.60',
+                'os_family': Workstation.OSFamily.LINUX,
+                'status': Workstation.OperationalStatus.UNKNOWN,
+                'seat_location': 'Row 3 Seat 1',
+            },
+        )
+        created_ws = Workstation.objects.get(code='721A-OS-INJ')
+        self.assertRedirects(reg_resp, reverse('workstations:workstation_detail', args=[created_ws.pk]))
+        self.assertEqual(created_ws.os_family, Workstation.OSFamily.UNSPECIFIED)
+
+        # 2. Inject laboratory, resource, os_family, and status into edit POST -> protected fields unchanged
+        edit_resp = self.client.post(
+            reverse('workstations:workstation_edit', args=[created_ws.pk]),
+            {
+                'laboratory': str(self.lab_b.pk),
+                'resource': str(self.desktop_b.pk),
+                'os_family': Workstation.OSFamily.WINDOWS,
+                'status': Workstation.OperationalStatus.DECOMMISSIONED,
+                'code': '721A-OS-INJ-EDITED',
+                'hostname': 'host-os-inj-edited',
+                'ip_address': '10.200.72.61',
+                'seat_location': 'Row 3 Seat 2',
+            },
+        )
+        self.assertRedirects(edit_resp, reverse('workstations:workstation_detail', args=[created_ws.pk]))
+        created_ws.refresh_from_db()
+        self.assertEqual(created_ws.laboratory_id, self.lab_a.pk)
+        self.assertEqual(created_ws.resource_id, self.res_a1.pk)
+        self.assertEqual(created_ws.os_family, Workstation.OSFamily.UNSPECIFIED)
+        self.assertEqual(created_ws.status, Workstation.OperationalStatus.UNKNOWN)
+        self.assertEqual(created_ws.code, '721A-OS-INJ-EDITED')
+        self.assertEqual(created_ws.hostname, 'host-os-inj-edited')
+
+        # 3. Cross-lab, non-desktop category, and consumable Resources rejected on registration
+        audit_before_invalid = AuditLog.objects.count()
+        ws_count_before = Workstation.objects.count()
+        for idx, bad_resource in enumerate((self.desktop_b, self.projector_a, self.consumable_res_a), start=1):
+            bad_resp = self.client.post(
+                reverse('workstations:workstation_create'),
+                {
+                    'laboratory': str(self.lab_a.pk),
+                    'resource': str(bad_resource.pk),
+                    'code': f'721A-BADRES-{idx}',
+                    'status': Workstation.OperationalStatus.UNKNOWN,
+                },
+            )
+            self.assertEqual(bad_resp.status_code, 200)
+            self.assertIn('resource', bad_resp.context['form'].errors)
+        self.assertEqual(Workstation.objects.count(), ws_count_before)
+        self.assertEqual(AuditLog.objects.count(), audit_before_invalid)
+
+    def test_faculty_privacy_readonly_and_hod_designation_isolation(self):
+        # Create an audit entry on ws_a so we prove Recent Audit History is withheld from Faculty
+        self.client.force_login(self.admin)
+        self.client.post(
+            reverse('workstations:workstation_edit', args=[self.ws_a.pk]),
+            {
+                'code': self.ws_a.code,
+                'hostname': self.ws_a.hostname,
+                'ip_address': self.ws_a.ip_address,
+                'seat_location': 'Row 1 Seat 9',
+            },
+        )
+
+        list_url = reverse('workstations:workstation_list')
+        detail_url = reverse('workstations:workstation_detail', args=[self.ws_a.pk])
+        create_url = reverse('workstations:workstation_create')
+        edit_url = reverse('workstations:workstation_edit', args=[self.ws_a.pk])
+        status_url = reverse('workstations:workstation_status', args=[self.ws_a.pk])
+
+        # Regular Faculty and HOD-designated Faculty (still role=FACULTY) share strict read-only, privacy-safe view
+        for faculty_user in (self.faculty_aiml, self.faculty_hod):
+            self.client.force_login(faculty_user)
+
+            list_resp = self.client.get(list_url)
+            self.assertEqual(list_resp.status_code, 200)
+            self.assertContains(list_resp, self.ws_a.code)
+            self.assertContains(list_resp, 'placeholder="Code, seat, tag, or lab..."')
+            self.assertNotContains(list_resp, '<th>Hostname</th>')
+            self.assertNotContains(list_resp, self.ws_a.hostname)
+            self.assertNotContains(list_resp, str(self.ws_a.ip_address))
+            self.assertNotContains(list_resp, 'Register Workstation')
+            self.assertNotContains(list_resp, create_url)
+            self.assertNotContains(list_resp, edit_url)
+            self.assertNotContains(list_resp, status_url)
+            self.assertNotContains(list_resp, 'Provision User')
+
+            # Faculty cannot discover hostnames via ?q= search
+            host_probe_resp = self.client.get(list_url, {'q': 'secret-host-721a'})
+            self.assertEqual(host_probe_resp.status_code, 200)
+            self.assertEqual(list(host_probe_resp.context['workstations']), [])
+            self.assertContains(host_probe_resp, 'colspan="6"')
+
+            detail_resp = self.client.get(detail_url)
+            self.assertEqual(detail_resp.status_code, 200)
+            self.assertContains(detail_resp, self.ws_a.code)
+            self.assertFalse(detail_resp.context['can_manage_workstation'])
+            self.assertEqual(list(detail_resp.context['recent_audit_logs']), [])
+            self.assertNotContains(detail_resp, '<dt class="col-sm-4 text-muted mb-2">Hostname</dt>')
+            self.assertNotContains(detail_resp, '<dt class="col-sm-4 text-muted mb-2">IP Address</dt>')
+            self.assertNotContains(detail_resp, self.ws_a.hostname)
+            self.assertNotContains(detail_resp, str(self.ws_a.ip_address))
+            self.assertNotContains(detail_resp, 'Recent Audit History')
+            self.assertNotContains(detail_resp, 'Edit Details')
+            self.assertNotContains(detail_resp, 'Change Status')
+            self.assertNotContains(detail_resp, edit_url)
+            self.assertNotContains(detail_resp, status_url)
+
+            for write_url in (create_url, edit_url, status_url):
+                self.assertEqual(self.client.get(write_url).status_code, 403)
+                self.assertEqual(self.client.post(write_url, {}).status_code, 403)
+
+        # Admin and assigned Lab In-Charge retain hostname/IP visibility and hostname search
+        for manager_user in (self.admin, self.incharge_a):
+            self.client.force_login(manager_user)
+            mgr_list = self.client.get(list_url, {'q': 'secret-host-721a'})
+            self.assertEqual(mgr_list.status_code, 200)
+            self.assertEqual(list(mgr_list.context['workstations']), [self.ws_a])
+            self.assertContains(mgr_list, '<th>Hostname</th>')
+            self.assertContains(mgr_list, self.ws_a.hostname)
+            self.assertContains(mgr_list, str(self.ws_a.ip_address))
+
+            mgr_detail = self.client.get(detail_url)
+            self.assertEqual(mgr_detail.status_code, 200)
+            self.assertContains(mgr_detail, self.ws_a.hostname)
+            self.assertContains(mgr_detail, str(self.ws_a.ip_address))
+
+        # Faculty without an assigned department sees zero workstation records
+        self.client.force_login(self.faculty_no_dept)
+        no_dept_list = self.client.get(list_url)
+        self.assertEqual(no_dept_list.status_code, 200)
+        self.assertEqual(no_dept_list.context['total_workstations'], 0)
+        self.assertContains(no_dept_list, 'colspan="6"')
+        self.assertNotContains(no_dept_list, self.ws_a.code)
+        self.assertEqual(self.client.get(detail_url).status_code, 404)
+
+    def test_status_reason_requirements_and_noop_audit_behavior(self):
+        self.client.force_login(self.incharge_a)
+        status_url = reverse('workstations:workstation_status', args=[self.ws_a.pk])
+        detail_url = reverse('workstations:workstation_detail', args=[self.ws_a.pk])
+
+        # Blank or whitespace reason rejected for DECOMMISSIONED and OUT_OF_SERVICE
+        for critical_status in (
+            Workstation.OperationalStatus.DECOMMISSIONED,
+            Workstation.OperationalStatus.OUT_OF_SERVICE,
+        ):
+            for blank_reason in ('', '   '):
+                audit_before = AuditLog.objects.count()
+                resp = self.client.post(
+                    status_url,
+                    {'status': critical_status, 'audit_reason': blank_reason},
+                )
+                self.assertEqual(resp.status_code, 200)
+                self.assertIn('audit_reason', resp.context['form'].errors)
+                self.ws_a.refresh_from_db()
+                self.assertEqual(self.ws_a.status, Workstation.OperationalStatus.OPERATIONAL)
+                self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # Blank reason allowed for non-critical transitions (e.g., UNDER_MAINTENANCE, OPERATIONAL)
+        audit_before = AuditLog.objects.count()
+        maint_resp = self.client.post(
+            status_url,
+            {'status': Workstation.OperationalStatus.UNDER_MAINTENANCE, 'audit_reason': ''},
+        )
+        self.assertRedirects(maint_resp, detail_url)
+        self.ws_a.refresh_from_db()
+        self.assertEqual(self.ws_a.status, Workstation.OperationalStatus.UNDER_MAINTENANCE)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+        maint_log = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(maint_log.changes.get('new_status'), Workstation.OperationalStatus.UNDER_MAINTENANCE)
+        self.assertNotIn('reason', maint_log.changes)
+
+        # No-op status submission does not create an audit entry
+        noop_resp = self.client.post(
+            status_url,
+            {'status': Workstation.OperationalStatus.UNDER_MAINTENANCE, 'audit_reason': 'Same status'},
+        )
+        self.assertRedirects(noop_resp, detail_url)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+        # Non-empty reason accepted and recorded for OUT_OF_SERVICE and DECOMMISSIONED
+        oos_resp = self.client.post(
+            status_url,
+            {'status': Workstation.OperationalStatus.OUT_OF_SERVICE, 'audit_reason': 'Motherboard failure'},
+        )
+        self.assertRedirects(oos_resp, detail_url)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 2)
+        oos_log = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(oos_log.changes.get('reason'), 'Motherboard failure')
+
+        # Unchanged critical status (OUT_OF_SERVICE -> OUT_OF_SERVICE) allows blank reason as a no-op
+        oos_noop = self.client.post(
+            status_url,
+            {'status': Workstation.OperationalStatus.OUT_OF_SERVICE, 'audit_reason': ''},
+        )
+        self.assertRedirects(oos_noop, detail_url)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 2)
+
+        # Actual transition OUT_OF_SERVICE -> DECOMMISSIONED still rejects blank reason
+        decomm_blank = self.client.post(
+            status_url,
+            {'status': Workstation.OperationalStatus.DECOMMISSIONED, 'audit_reason': '   '},
+        )
+        self.assertEqual(decomm_blank.status_code, 200)
+        self.assertIn('audit_reason', decomm_blank.context['form'].errors)
+        self.ws_a.refresh_from_db()
+        self.assertEqual(self.ws_a.status, Workstation.OperationalStatus.OUT_OF_SERVICE)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 2)
+
+        decomm_resp = self.client.post(
+            status_url,
+            {'status': Workstation.OperationalStatus.DECOMMISSIONED, 'audit_reason': 'End of lifecycle'},
+        )
+        self.assertRedirects(decomm_resp, detail_url)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 3)
+        decomm_log = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(decomm_log.changes.get('new_status'), Workstation.OperationalStatus.DECOMMISSIONED)
+        self.assertEqual(decomm_log.changes.get('reason'), 'End of lifecycle')
+
+        # Unchanged critical status (DECOMMISSIONED -> DECOMMISSIONED) allows blank reason as a no-op
+        decomm_noop = self.client.post(
+            status_url,
+            {'status': Workstation.OperationalStatus.DECOMMISSIONED, 'audit_reason': ''},
+        )
+        self.assertRedirects(decomm_noop, detail_url)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 3)
+
+    def test_http_capacity_decommission_reactivation_and_hostname_reuse(self):
+        self.client.force_login(self.incharge_a)
+        create_url = reverse('workstations:workstation_create')
+
+        # Fill capacity (quantity=2) through registration view
+        self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.small_desktop_a.pk),
+                'code': '721A-HCAP-01',
+                'hostname': 'reusable-host-01',
+                'status': Workstation.OperationalStatus.OPERATIONAL,
+            },
+        )
+        self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.small_desktop_a.pk),
+                'code': '721A-HCAP-02',
+                'hostname': 'fixed-host-02',
+                'status': Workstation.OperationalStatus.UNKNOWN,
+            },
+        )
+        ws1 = Workstation.objects.get(code='721A-HCAP-01')
+        ws2 = Workstation.objects.get(code='721A-HCAP-02')
+
+        # Exceeding Resource.quantity fails cleanly without creating workstation
+        overflow_resp = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.small_desktop_a.pk),
+                'code': '721A-HCAP-03',
+                'status': Workstation.OperationalStatus.UNKNOWN,
+            },
+        )
+        self.assertEqual(overflow_resp.status_code, 200)
+        self.assertIn('resource', overflow_resp.context['form'].errors)
+        self.assertFalse(Workstation.objects.filter(code='721A-HCAP-03').exists())
+
+        # Decommissioning ws1 frees capacity slot & releases hostname without altering Resource quantities
+        self.client.post(
+            reverse('workstations:workstation_status', args=[ws1.pk]),
+            {'status': Workstation.OperationalStatus.DECOMMISSIONED, 'audit_reason': 'Replaced unit'},
+        )
+        ws1.refresh_from_db()
+        self.assertEqual(ws1.status, Workstation.OperationalStatus.DECOMMISSIONED)
+        self.small_desktop_a.refresh_from_db()
+        self.assertEqual(self.small_desktop_a.quantity, 2)
+        self.assertEqual(self.small_desktop_a.available_quantity, 2)
+
+        # Replacement workstation on small_desktop_a uses a distinct hostname so capacity isolation is unambiguous
+        reg_ws3 = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.small_desktop_a.pk),
+                'code': '721A-HCAP-03',
+                'hostname': 'replacement-host-03',
+                'status': Workstation.OperationalStatus.OPERATIONAL,
+            },
+        )
+        ws3 = Workstation.objects.get(code='721A-HCAP-03')
+        self.assertRedirects(reg_ws3, reverse('workstations:workstation_detail', args=[ws3.pk]))
+
+        # Reactivating ws1 while small_desktop_a is at capacity (2/2) fails strictly on capacity
+        audit_before_react_fail = AuditLog.objects.count()
+        react_cap_fail = self.client.post(
+            reverse('workstations:workstation_status', args=[ws1.pk]),
+            {'status': Workstation.OperationalStatus.OPERATIONAL, 'audit_reason': 'Try reactivate at cap'},
+        )
+        self.assertEqual(react_cap_fail.status_code, 200)
+        self.assertTrue(react_cap_fail.context['form'].non_field_errors())
+        self.assertContains(react_cap_fail, 'cannot exceed resource quantity')
+        ws1.refresh_from_db()
+        self.assertEqual(ws1.status, Workstation.OperationalStatus.DECOMMISSIONED)
+        self.assertEqual(AuditLog.objects.count(), audit_before_react_fail)
+
+        # Hostname reuse after decommissioning succeeds on another resource group with free capacity
+        reg_ws4 = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.res_a1.pk),
+                'code': '721A-HCAP-04',
+                'hostname': 'reusable-host-01',
+                'status': Workstation.OperationalStatus.OPERATIONAL,
+            },
+        )
+        ws4 = Workstation.objects.get(code='721A-HCAP-04')
+        self.assertRedirects(reg_ws4, reverse('workstations:workstation_detail', args=[ws4.pk]))
+
+        # Decommission ws2 to free capacity (1/2); reactivating ws1 now fails strictly on hostname conflict
+        self.client.post(
+            reverse('workstations:workstation_status', args=[ws2.pk]),
+            {'status': Workstation.OperationalStatus.DECOMMISSIONED, 'audit_reason': 'Free slot'},
+        )
+        react_host_fail = self.client.post(
+            reverse('workstations:workstation_status', args=[ws1.pk]),
+            {'status': Workstation.OperationalStatus.OPERATIONAL, 'audit_reason': 'Try reactivate with dup host'},
+        )
+        self.assertEqual(react_host_fail.status_code, 200)
+        self.assertIn('status', react_host_fail.context['form'].errors)
+        ws1.refresh_from_db()
+        self.assertEqual(ws1.status, Workstation.OperationalStatus.DECOMMISSIONED)
+
+        # Decommission ws4 to release hostname too -> reactivation of ws1 succeeds
+        self.client.post(
+            reverse('workstations:workstation_status', args=[ws4.pk]),
+            {'status': Workstation.OperationalStatus.DECOMMISSIONED, 'audit_reason': 'Release hostname'},
+        )
+        react_ok = self.client.post(
+            reverse('workstations:workstation_status', args=[ws1.pk]),
+            {'status': Workstation.OperationalStatus.OPERATIONAL, 'audit_reason': 'Restored to service'},
+        )
+        self.assertRedirects(react_ok, reverse('workstations:workstation_detail', args=[ws1.pk]))
+        ws1.refresh_from_db()
+        self.assertEqual(ws1.status, Workstation.OperationalStatus.OPERATIONAL)
+
+        self.small_desktop_a.refresh_from_db()
+        self.assertEqual(self.small_desktop_a.quantity, 2)
+        self.assertEqual(self.small_desktop_a.available_quantity, 2)
+
+    def test_audit_logging_for_create_edit_and_noops(self):
+        self.client.force_login(self.incharge_a)
+        audit_start = AuditLog.objects.count()
+
+        # Successful registration creates CREATE AuditLog
+        reg_resp = self.client.post(
+            reverse('workstations:workstation_create'),
+            {
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.res_a1.pk),
+                'code': '721A-AUD-01',
+                'hostname': 'aud-host-01',
+                'ip_address': '10.200.72.80',
+                'status': Workstation.OperationalStatus.UNKNOWN,
+                'seat_location': 'Row 4 Seat 1',
+            },
+        )
+        ws = Workstation.objects.get(code='721A-AUD-01')
+        self.assertRedirects(reg_resp, reverse('workstations:workstation_detail', args=[ws.pk]))
+        self.assertEqual(AuditLog.objects.count(), audit_start + 1)
+        create_log = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(create_log.action, AuditLog.AuditAction.CREATE)
+        self.assertEqual(create_log.actor, self.incharge_a)
+        self.assertEqual(create_log.target_object_id, str(ws.pk))
+        self.assertEqual(create_log.changes.get('event'), 'workstation_registered')
+        self.assertEqual(create_log.changes.get('workstation_code'), '721A-AUD-01')
+
+        # Actual edit creates UPDATE AuditLog with changed fields delta
+        edit_url = reverse('workstations:workstation_edit', args=[ws.pk])
+        edit_resp = self.client.post(
+            edit_url,
+            {
+                'code': '721A-AUD-01',
+                'hostname': 'aud-host-01-updated',
+                'ip_address': '10.200.72.81',
+                'seat_location': 'Row 4 Seat 1',
+            },
+        )
+        self.assertRedirects(edit_resp, reverse('workstations:workstation_detail', args=[ws.pk]))
+        self.assertEqual(AuditLog.objects.count(), audit_start + 2)
+        update_log = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(update_log.action, AuditLog.AuditAction.UPDATE)
+        self.assertEqual(update_log.changes.get('event'), 'workstation_updated')
+        self.assertEqual(
+            update_log.changes.get('fields'),
+            {
+                'hostname': {'old': 'aud-host-01', 'new': 'aud-host-01-updated'},
+                'ip_address': {'old': '10.200.72.80', 'new': '10.200.72.81'},
+            },
+        )
+
+        # No-op edit does not create an AuditLog entry
+        noop_edit_resp = self.client.post(
+            edit_url,
+            {
+                'code': '721A-AUD-01',
+                'hostname': 'aud-host-01-updated',
+                'ip_address': '10.200.72.81',
+                'seat_location': 'Row 4 Seat 1',
+            },
+        )
+        self.assertRedirects(noop_edit_resp, reverse('workstations:workstation_detail', args=[ws.pk]))
+        self.assertEqual(AuditLog.objects.count(), audit_start + 2)
+
+        # Failed edit (blank code) creates no AuditLog entry
+        bad_edit_resp = self.client.post(
+            edit_url,
+            {
+                'code': '   ',
+                'hostname': 'aud-host-01-updated',
+                'ip_address': '10.200.72.81',
+                'seat_location': 'Row 4 Seat 1',
+            },
+        )
+        self.assertEqual(bad_edit_resp.status_code, 200)
+        self.assertEqual(AuditLog.objects.count(), audit_start + 2)
+
+    def test_rendering_all_pages_empty_optional_fields_and_em_dash_output(self):
+        empty_ws = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.unbranded_desktop_a,
+            code='721A-EMPTY-01',
+            hostname='',
+            ip_address=None,
+            seat_location='',
+            status=Workstation.OperationalStatus.UNKNOWN,
+        )
+        self.client.force_login(self.admin)
+
+        list_resp = self.client.get(reverse('workstations:workstation_list'))
+        self.assertEqual(list_resp.status_code, 200)
+        self.assertContains(list_resp, '721A-EMPTY-01')
+        self.assertNotContains(list_resp, '&amp;mdash;')
+        self.assertContains(list_resp, '<td class="small"><span class="text-muted">&mdash;</span></td>', html=True)
+
+        detail_resp = self.client.get(reverse('workstations:workstation_detail', args=[empty_ws.pk]))
+        self.assertEqual(detail_resp.status_code, 200)
+        self.assertContains(detail_resp, '721A-EMPTY-01')
+        self.assertNotContains(detail_resp, '&amp;mdash;')
+        self.assertContains(
+            detail_resp,
+            '<dt class="col-sm-4 text-muted mb-2">Hostname</dt><dd class="col-sm-8 mb-2">—</dd>',
+            html=True,
+        )
+        self.assertContains(
+            detail_resp,
+            '<dt class="col-sm-4 text-muted mb-2">IP Address</dt><dd class="col-sm-8 mb-2">—</dd>',
+            html=True,
+        )
+        self.assertContains(
+            detail_resp,
+            '<dt class="col-sm-4 text-muted mb-2">Seat / Bench Location</dt><dd class="col-sm-8 mb-2">—</dd>',
+            html=True,
+        )
+        self.assertContains(
+            detail_resp,
+            '<dt class="col-sm-5 text-muted mb-2">Brand / Model</dt><dd class="col-sm-7 mb-2">—</dd>',
+            html=True,
+        )
+        self.assertContains(detail_resp, f"1 / {self.unbranded_desktop_a.quantity} active slots used")
+        self.assertContains(detail_resp, f"{self.unbranded_desktop_a.quantity - 1} available for registration")
+        self.assertContains(detail_resp, 'No audit log entries recorded for this workstation yet.')
+
+        # Faculty view of empty_ws hides Hostname/IP rows while still rendering em dashes for Seat and Brand/Model
+        self.client.force_login(self.faculty_aiml)
+        faculty_detail = self.client.get(reverse('workstations:workstation_detail', args=[empty_ws.pk]))
+        self.assertEqual(faculty_detail.status_code, 200)
+        self.assertNotContains(faculty_detail, '<dt class="col-sm-4 text-muted mb-2">Hostname</dt>')
+        self.assertNotContains(faculty_detail, '<dt class="col-sm-4 text-muted mb-2">IP Address</dt>')
+        self.assertContains(
+            faculty_detail,
+            '<dt class="col-sm-4 text-muted mb-2">Seat / Bench Location</dt><dd class="col-sm-8 mb-2">—</dd>',
+            html=True,
+        )
+        self.assertContains(
+            faculty_detail,
+            '<dt class="col-sm-5 text-muted mb-2">Brand / Model</dt><dd class="col-sm-7 mb-2">—</dd>',
+            html=True,
+        )
+        self.client.force_login(self.admin)
+
+        create_resp = self.client.get(reverse('workstations:workstation_create'))
+        self.assertEqual(create_resp.status_code, 200)
+        self.assertContains(create_resp, 'Register Workstation')
+        self.assertNotContains(create_resp, 'name="os_family"')
+
+        edit_resp = self.client.get(reverse('workstations:workstation_edit', args=[empty_ws.pk]))
+        self.assertEqual(edit_resp.status_code, 200)
+        self.assertContains(edit_resp, f'Edit Workstation {empty_ws.code}')
+        self.assertContains(edit_resp, 'name="code"')
+        self.assertNotContains(edit_resp, 'name="laboratory"')
+        self.assertNotContains(edit_resp, 'name="resource"')
+
+        status_resp = self.client.get(reverse('workstations:workstation_status', args=[empty_ws.pk]))
+        self.assertEqual(status_resp.status_code, 200)
+        self.assertContains(status_resp, f'Change Status: {empty_ws.code}')
+        self.assertContains(status_resp, 'name="status"')
+        self.assertContains(status_resp, 'name="audit_reason"')
+
+    def test_list_filters_invalid_uuids_and_registration_dropdown_json_script(self):
+        self.client.force_login(self.admin)
+        list_url = reverse('workstations:workstation_list')
+
+        # Valid search + multi-filter retains selected state and filters rows accurately
+        filtered = self.client.get(
+            list_url,
+            {
+                'q': 'secret-host',
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.res_a1.pk),
+                'status': Workstation.OperationalStatus.OPERATIONAL,
+                'os_family': Workstation.OSFamily.UNSPECIFIED,
+            },
+        )
+        self.assertEqual(filtered.status_code, 200)
+        self.assertEqual(list(filtered.context['workstations']), [self.ws_a])
+        self.assertContains(filtered, 'value="secret-host"')
+        self.assertContains(filtered, f'value="{self.lab_a.pk}" selected')
+        self.assertContains(filtered, f'value="{self.res_a1.pk}" selected')
+        self.assertContains(filtered, f'value="{Workstation.OperationalStatus.OPERATIONAL}" selected')
+        self.assertContains(filtered, f'value="{Workstation.OSFamily.UNSPECIFIED}" selected')
+
+        # Invalid UUID filters return empty table cleanly; invalid status/OS are ignored without errors
+        bad_lab_filter = self.client.get(list_url, {'laboratory': 'not-a-uuid'})
+        self.assertEqual(bad_lab_filter.status_code, 200)
+        self.assertEqual(list(bad_lab_filter.context['workstations']), [])
+
+        bad_res_filter = self.client.get(list_url, {'resource': 'not-a-uuid'})
+        self.assertEqual(bad_res_filter.status_code, 200)
+        self.assertEqual(list(bad_res_filter.context['workstations']), [])
+
+        bad_choice_filter = self.client.get(list_url, {'status': 'INVALID', 'os_family': 'SOLARIS'})
+        self.assertEqual(bad_choice_filter.status_code, 200)
+        self.assertEqual(bad_choice_filter.context['total_workstations'], 3)
+
+        # Lab preselection and json_script data on registration form for Admin vs Lab In-Charge A
+        create_url = reverse('workstations:workstation_create')
+        preselect_admin = self.client.get(create_url, {'laboratory': str(self.lab_a.pk)})
+        self.assertEqual(preselect_admin.status_code, 200)
+        self.assertEqual(preselect_admin.context['form'].initial.get('laboratory'), self.lab_a)
+        res_qs_admin = preselect_admin.context['form'].fields['resource'].queryset
+        self.assertTrue(all(r.laboratory_id == self.lab_a.pk for r in res_qs_admin))
+        admin_json = self._extract_resources_json(preselect_admin)
+        admin_json_ids = {item['id'] for item in admin_json}
+        self.assertIn(str(self.res_a1.pk), admin_json_ids)
+        self.assertIn(str(self.desktop_b.pk), admin_json_ids)
+        self.assertNotIn(str(self.projector_a.pk), admin_json_ids)
+        self.assertNotIn(str(self.consumable_res_a.pk), admin_json_ids)
+
+        # Lab In-Charge A: json_script includes only Lab A desktop resources; tampered ?laboratory=lab_b ignored
+        self.client.force_login(self.incharge_a)
+        tampered_preselect = self.client.get(create_url, {'laboratory': str(self.lab_b.pk)})
+        self.assertEqual(tampered_preselect.status_code, 200)
+        self.assertIsNone(tampered_preselect.context['form'].initial.get('laboratory'))
+        incharge_json = self._extract_resources_json(tampered_preselect)
+        self.assertTrue(all(item['laboratory_id'] == str(self.lab_a.pk) for item in incharge_json))
+        self.assertFalse(any(item['id'] == str(self.desktop_b.pk) for item in incharge_json))
+
+        # Bound POST with blank code preserves Lab A resource choices and keeps selected resource
+        bound_err_resp = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'resource': str(self.res_a1.pk),
+                'code': '   ',
+                'status': Workstation.OperationalStatus.UNKNOWN,
+            },
+        )
+        self.assertEqual(bound_err_resp.status_code, 200)
+        bound_res_qs = bound_err_resp.context['form'].fields['resource'].queryset
+        self.assertTrue(bound_res_qs.filter(pk=self.res_a1.pk).exists())
+        self.assertTrue(all(r.laboratory_id == self.lab_a.pk for r in bound_res_qs))
+
+        # Bound POST with forged/invalid laboratory fails closed to empty resource queryset
+        forged_bound_resp = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_b.pk),
+                'resource': str(self.desktop_b.pk),
+                'code': '721B-BOUND-FAIL',
+                'status': Workstation.OperationalStatus.UNKNOWN,
+            },
+        )
+        self.assertEqual(forged_bound_resp.status_code, 200)
+        self.assertEqual(forged_bound_resp.context['form'].fields['resource'].queryset.count(), 0)
+
+    def test_update_and_status_forms_remap_excluded_field_model_errors_without_valueerror(self):
+        ws1 = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.small_desktop_a,
+            code='721A-MAP-01',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.small_desktop_a,
+            code='721A-MAP-02',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+
+        # Simulate capacity excess on an existing resource so Workstation.clean() raises ValidationError({'resource': ...})
+        Resource.objects.filter(pk=self.small_desktop_a.pk).update(quantity=1)
+        ws1.refresh_from_db()
+
+        update_form = WorkstationUpdateForm(
+            data={
+                'code': ws1.code,
+                'hostname': ws1.hostname,
+                'ip_address': '',
+                'seat_location': 'Row 9 Seat 1',
+            },
+            instance=ws1,
+            actor=self.incharge_a,
+        )
+        self.assertFalse(update_form.is_valid())
+        self.assertTrue(any('cannot exceed resource quantity' in msg for msg in update_form.non_field_errors()))
+
+        self.client.force_login(self.incharge_a)
+        edit_resp = self.client.post(
+            reverse('workstations:workstation_edit', args=[ws1.pk]),
+            {
+                'code': ws1.code,
+                'hostname': '',
+                'ip_address': '',
+                'seat_location': 'Row 9 Seat 1',
+            },
+        )
+        self.assertEqual(edit_resp.status_code, 200)
+        self.assertTrue(edit_resp.context['form'].non_field_errors())
+
+        # Also test excluded 'laboratory' and 'resource' model errors on WorkstationUpdateForm
+        mismatched_ws = Workstation.objects.get(pk=ws1.pk)
+        mismatched_ws.laboratory = self.lab_b
+        mismatch_form = WorkstationUpdateForm(
+            data={
+                'code': mismatched_ws.code,
+                'hostname': '',
+                'ip_address': '',
+                'seat_location': '',
+            },
+            instance=mismatched_ws,
+            actor=self.admin,
+        )
+        self.assertFalse(mismatch_form.is_valid())
+        non_field_text = ' '.join(mismatch_form.non_field_errors())
+        self.assertIn('laboratory cannot be changed', non_field_text)
+
+        # StatusForm reactivating DECOMMISSIONED workstation when resource is at capacity maps 'resource' safely
+        ws1.status = Workstation.OperationalStatus.DECOMMISSIONED
+        ws1.save()
+        status_form = WorkstationStatusForm(
+            data={
+                'status': Workstation.OperationalStatus.OPERATIONAL,
+                'audit_reason': 'Attempt reactivation',
+            },
+            instance=ws1,
+            actor=self.incharge_a,
+        )
+        self.assertFalse(status_form.is_valid())
+        self.assertTrue(any('cannot exceed resource quantity' in msg for msg in status_form.non_field_errors()))

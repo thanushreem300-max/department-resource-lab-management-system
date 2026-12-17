@@ -1,0 +1,228 @@
+{% extends 'base.html' %}
+
+{% block title %}Workstations | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Laboratory Workstations</h2>
+        <p class="text-muted small mb-0">
+            {% if user.is_admin_or_hod or user.is_superuser %}
+                Physical workstation inventory and operational status across all laboratories.
+            {% elif user.is_lab_incharge %}
+                Physical workstation inventory and operational status for your assigned laboratories.
+            {% else %}
+                Read-only physical workstation inventory for your department laboratories.
+            {% endif %}
+        </p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        {% if can_manage_workstations %}
+            <a href="{% url 'workstations:workstation_create' %}{% if selected_laboratory %}?laboratory={{ selected_laboratory|urlencode }}{% endif %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+                <i class="bi bi-plus-circle me-1"></i>Register Workstation
+            </a>
+        {% endif %}
+        <a href="{% url 'dashboard' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
+        </a>
+    </div>
+</div>
+
+<!-- Status Summary Cards -->
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Total Registered</span>
+                <i class="bi bi-pc-display text-cyan-dark fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_workstations }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Operational</span>
+                <i class="bi bi-check-circle text-success fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ operational_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Maint. / Out of Service</span>
+                <i class="bi bi-wrench-adjustable text-warning fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ maintenance_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-6 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Pending Inspection</span>
+                <i class="bi bi-question-circle text-secondary fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ unknown_count }}</div>
+        </div>
+    </div>
+    <div class="col-12 col-md-6 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Decommissioned</span>
+                <i class="bi bi-archive text-dark fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ decommissioned_count }}</div>
+        </div>
+    </div>
+</div>
+
+<!-- Search & Filters -->
+<div class="drlms-card p-3 mb-4">
+    <form method="get" class="row g-2 align-items-end">
+        <div class="col-md-3">
+            <label for="id_q" class="form-label small fw-semibold text-muted">Search</label>
+            <input id="id_q" type="text" name="q" value="{{ search_query }}" class="form-control form-control-sm" placeholder="{% if can_manage_workstations %}Code, hostname, seat, tag, or lab...{% else %}Code, seat, tag, or lab...{% endif %}">
+        </div>
+        <div class="col-md-2">
+            <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
+            <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
+                <option value="">All Laboratories</option>
+                {% for lab in laboratories %}
+                    <option value="{{ lab.pk }}" {% if selected_laboratory == lab.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ lab.code }} (Room {{ lab.room_number }})
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label for="id_resource" class="form-label small fw-semibold text-muted">Desktop Resource</label>
+            <select id="id_resource" name="resource" class="form-select form-select-sm">
+                <option value="">All Desktop Resources</option>
+                {% for res in resources %}
+                    <option value="{{ res.pk }}" {% if selected_resource == res.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ res.asset_tag }} &mdash; {{ res.laboratory.code }}
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label for="id_status" class="form-label small fw-semibold text-muted">Status</label>
+            <select id="id_status" name="status" class="form-select form-select-sm">
+                <option value="">All Statuses</option>
+                {% for value, label in status_choices %}
+                    <option value="{{ value }}" {% if selected_status == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label for="id_os_family" class="form-label small fw-semibold text-muted">OS Family</label>
+            <select id="id_os_family" name="os_family" class="form-select form-select-sm">
+                <option value="">All OS Families</option>
+                {% for value, label in os_choices %}
+                    <option value="{{ value }}" {% if selected_os_family == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-12 d-flex flex-wrap justify-content-end gap-2 mt-2">
+            <a href="{% url 'workstations:workstation_list' %}" class="btn btn-sm btn-outline-secondary">
+                <i class="bi bi-x-circle me-1"></i>Clear Filters
+            </a>
+            <button type="submit" class="btn btn-sm drlms-btn-navy fw-semibold px-3">
+                <i class="bi bi-funnel me-1"></i>Apply Filters
+            </button>
+        </div>
+    </form>
+</div>
+
+<!-- Workstation Table -->
+<div class="drlms-card">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-pc-display me-2 text-cyan-dark"></i>Registered Workstations</h6>
+        <span class="badge drlms-navy-badge">{{ workstations|length }} entries</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Code</th>
+                    <th>Laboratory</th>
+                    <th>Asset Tag</th>
+                    {% if can_manage_workstations %}
+                        <th>Hostname</th>
+                    {% endif %}
+                    <th>OS Family</th>
+                    <th>Status</th>
+                    <th class="text-end">Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for ws in workstations %}
+                    <tr>
+                        <td>
+                            <a href="{% url 'workstations:workstation_detail' ws.pk %}" class="fw-semibold text-navy text-decoration-none">
+                                {{ ws.code }}
+                            </a>
+                            {% if ws.seat_location %}
+                                <div class="small text-muted">{{ ws.seat_location }}</div>
+                            {% endif %}
+                        </td>
+                        <td class="small">
+                            <div class="fw-semibold text-navy">{{ ws.laboratory.code }}</div>
+                            <span class="text-muted">{{ ws.laboratory.name }}</span>
+                        </td>
+                        <td class="small">
+                            <span class="badge bg-light text-dark border">{{ ws.resource.asset_tag }}</span>
+                        </td>
+                        {% if can_manage_workstations %}
+                            <td class="small">
+                                {% if ws.hostname %}
+                                    <span class="text-navy">{{ ws.hostname }}</span>
+                                {% else %}
+                                    <span class="text-muted">&mdash;</span>
+                                {% endif %}
+                                {% if ws.ip_address %}
+                                    <div class="text-muted">{{ ws.ip_address }}</div>
+                                {% endif %}
+                            </td>
+                        {% endif %}
+                        <td class="small">{{ ws.get_os_family_display }}</td>
+                        <td>
+                            {% if ws.status == 'OPERATIONAL' %}
+                                <span class="badge bg-success badge-status">{{ ws.get_status_display }}</span>
+                            {% elif ws.status == 'UNDER_MAINTENANCE' %}
+                                <span class="badge bg-warning text-dark badge-status">{{ ws.get_status_display }}</span>
+                            {% elif ws.status == 'OUT_OF_SERVICE' %}
+                                <span class="badge bg-danger badge-status">{{ ws.get_status_display }}</span>
+                            {% elif ws.status == 'DECOMMISSIONED' %}
+                                <span class="badge bg-dark badge-status">{{ ws.get_status_display }}</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status">{{ ws.get_status_display }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="text-end text-nowrap">
+                            <a href="{% url 'workstations:workstation_detail' ws.pk %}" class="btn btn-sm btn-outline-secondary">
+                                View
+                            </a>
+                            {% if can_manage_workstations %}
+                                <a href="{% url 'workstations:workstation_edit' ws.pk %}" class="btn btn-sm btn-outline-dark">
+                                    Edit
+                                </a>
+                                <a href="{% url 'workstations:workstation_status' ws.pk %}" class="btn btn-sm btn-outline-primary">
+                                    Status
+                                </a>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="{% if can_manage_workstations %}7{% else %}6{% endif %}" class="text-center text-muted py-4 small">
+                            <i class="bi bi-info-circle me-1"></i>No workstations found matching your scope and filters.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,42 @@
+{% extends 'base.html' %}
+{% load crispy_forms_tags %}
+
+{% block title %}Edit {{ workstation.code }} | Workstations | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-7">
+        <div class="drlms-card">
+            <div class="px-4 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                    <h5 class="fw-bold text-navy mb-0"><i class="bi bi-pencil-square me-2 text-cyan-dark"></i>Edit Workstation {{ workstation.code }}</h5>
+                    <small class="text-muted">
+                        {{ workstation.laboratory.code }} &bull; Resource: {{ workstation.resource.asset_tag }}
+                        &bull; OS: {{ workstation.get_os_family_display }} &bull; Status: {{ workstation.get_status_display }}
+                    </small>
+                </div>
+                <a href="{% url 'workstations:workstation_detail' workstation.pk %}" class="btn btn-sm btn-outline-secondary">
+                    <i class="bi bi-arrow-left me-1"></i>Back
+                </a>
+            </div>
+            <div class="p-4">
+                <div class="alert alert-light border small text-muted mb-3">
+                    <i class="bi bi-lock me-1"></i>
+                    Laboratory, linked desktop resource, OS family, and operational status are locked on this form.
+                    Use the dedicated status page to update operational status.
+                </div>
+                <form method="post" novalidate>
+                    {% csrf_token %}
+                    {{ form|crispy }}
+                    <div class="d-flex flex-wrap gap-2 mt-3">
+                        <button type="submit" class="btn drlms-btn-navy fw-semibold">
+                            <i class="bi bi-save me-1"></i>Save Changes
+                        </button>
+                        <a href="{% url 'workstations:workstation_detail' workstation.pk %}" class="btn btn-outline-secondary">Cancel</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

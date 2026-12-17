@@ -52,6 +52,11 @@
                     <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'inventory' %}active{% endif %}" href="{% url 'inventory:resource_list' %}">
                         <i class="bi bi-box-seam-fill me-2"></i>Inventory Catalog
                     </a>
+                    {% if user.is_faculty or user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'workstations' %}active{% endif %}" href="{% url 'workstations:workstation_list' %}">
+                            <i class="bi bi-pc-display me-2"></i>Workstations
+                        </a>
+                    {% endif %}
 
                     {% if user.is_student %}
                         <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'report_problem' %}active{% endif %}" href="{% url 'maintenance:report_problem' %}">

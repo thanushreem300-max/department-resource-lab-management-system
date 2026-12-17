@@ -1,0 +1,76 @@
+{% extends 'base.html' %}
+{% load crispy_forms_tags %}
+
+{% block title %}Register Workstation | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <div class="drlms-card">
+            <div class="px-4 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                    <h5 class="fw-bold text-navy mb-0"><i class="bi bi-pc-display me-2 text-cyan-dark"></i>Register Workstation</h5>
+                    <small class="text-muted">Link a physical workstation to an eligible desktop resource group. Operating system remains unrecorded until verification.</small>
+                </div>
+                <a href="{% url 'workstations:workstation_list' %}" class="btn btn-sm btn-outline-secondary">
+                    <i class="bi bi-arrow-left me-1"></i>Back
+                </a>
+            </div>
+            <div class="p-4">
+                <form method="post" novalidate>
+                    {% csrf_token %}
+                    {{ form|crispy }}
+                    <div class="d-flex flex-wrap gap-2 mt-3">
+                        <button type="submit" class="btn drlms-btn-navy fw-semibold">
+                            <i class="bi bi-plus-circle me-1"></i>Register Workstation
+                        </button>
+                        <a href="{% url 'workstations:workstation_list' %}" class="btn btn-outline-secondary">Cancel</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{{ resources_data|json_script:"workstation-resources-data" }}
+{% endblock %}
+
+{% block extra_js %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    const labSelect = document.getElementById('id_laboratory');
+    const resourceSelect = document.getElementById('id_resource');
+    const dataEl = document.getElementById('workstation-resources-data');
+    if (!labSelect || !resourceSelect || !dataEl) return;
+
+    const allResources = JSON.parse(dataEl.textContent || '[]');
+
+    function filterResourcesByLab() {
+        const selectedLab = labSelect.value;
+        const previousVal = resourceSelect.value;
+
+        resourceSelect.innerHTML = '';
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = 'Select a desktop resource group...';
+        resourceSelect.appendChild(emptyOpt);
+
+        const filtered = selectedLab
+            ? allResources.filter(function (item) { return item.laboratory_id === selectedLab; })
+            : allResources;
+
+        filtered.forEach(function (item) {
+            const opt = document.createElement('option');
+            opt.value = item.id;
+            opt.textContent = item.label;
+            if (item.id === previousVal) {
+                opt.selected = true;
+            }
+            resourceSelect.appendChild(opt);
+        });
+    }
+
+    labSelect.addEventListener('change', filterResourcesByLab);
+    filterResourcesByLab();
+});
+</script>
+{% endblock %}

@@ -1,0 +1,48 @@
+{% extends 'base.html' %}
+{% load crispy_forms_tags %}
+
+{% block title %}Change Status: {{ workstation.code }} | Workstations | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-7">
+        <div class="drlms-card">
+            <div class="px-4 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                    <h5 class="fw-bold text-navy mb-0"><i class="bi bi-arrow-repeat me-2 text-cyan-dark"></i>Change Status: {{ workstation.code }}</h5>
+                    <small class="text-muted">{{ workstation.laboratory.name }} ({{ workstation.laboratory.code }}) &bull; Resource: {{ workstation.resource.asset_tag }}</small>
+                </div>
+                <a href="{% url 'workstations:workstation_detail' workstation.pk %}" class="btn btn-sm btn-outline-secondary">
+                    <i class="bi bi-arrow-left me-1"></i>Back
+                </a>
+            </div>
+            <div class="p-4">
+                <div class="d-flex align-items-center justify-content-between p-3 rounded-2 border drlms-surface-muted mb-3">
+                    <span class="small fw-semibold text-muted">Current Status</span>
+                    <span class="badge drlms-navy-badge">{{ workstation.get_status_display }}</span>
+                </div>
+
+                <div class="alert alert-light border small text-muted mb-3">
+                    <div class="fw-semibold text-navy mb-1"><i class="bi bi-info-circle me-1"></i>Status Update, Decommissioning &amp; Reactivation Notes</div>
+                    <ul class="mb-0 ps-3">
+                        <li><strong>Reason Required for Critical Statuses:</strong> A non-empty reason is required when marking a workstation <em>Out of Service</em> or <em>Decommissioned / Retired</em>; reasons remain optional for other statuses.</li>
+                        <li><strong>Decommissioned / Retired:</strong> Frees one active slot against the linked desktop resource quantity and releases this workstation's active hostname for reuse, while preserving the workstation record and full audit history.</li>
+                        <li><strong>Reactivating from Decommissioned:</strong> Re-validates available capacity on the linked desktop resource and checks that no other active workstation in the laboratory uses the same hostname.</li>
+                    </ul>
+                </div>
+
+                <form method="post" novalidate>
+                    {% csrf_token %}
+                    {{ form|crispy }}
+                    <div class="d-flex flex-wrap gap-2 mt-3">
+                        <button type="submit" class="btn drlms-btn-navy fw-semibold">
+                            <i class="bi bi-check2-circle me-1"></i>Update Status
+                        </button>
+                        <a href="{% url 'workstations:workstation_detail' workstation.pk %}" class="btn btn-outline-secondary">Cancel</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
