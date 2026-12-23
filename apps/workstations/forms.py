@@ -385,6 +385,23 @@ class WorkstationStatusForm(_RemapExcludedFieldErrorsMixin, forms.ModelForm):
                 exclude_pk=self.instance.pk,
             )
             if 'hostname' in dup_errors:
+                # Adding an error on 'status' removes it from cleaned_data, so _post_clean()
+                # keeps self.instance.status as DECOMMISSIONED and skips model capacity validation.
+                # Check capacity explicitly here so reactivation capacity blockers are still reported.
+                if (
+                    self.instance.resource_id
+                    and self._current_status == Workstation.OperationalStatus.DECOMMISSIONED
+                ):
+                    previous_instance_status = self.instance.status
+                    try:
+                        self.instance.status = new_status
+                        self.instance._validate_capacity(self.instance.resource)
+                    except ValidationError as exc:
+                        for message in exc.messages:
+                            self.add_error(None, message)
+                    finally:
+                        self.instance.status = previous_instance_status
+
                 self.add_error(
                     'status',
                     f"Cannot reactivate workstation because hostname '{self.instance.hostname}' "
