@@ -1,0 +1,327 @@
+{% extends 'base.html' %}
+
+{% block title %}Equipment Catalog | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb small mb-0">
+        <li class="breadcrumb-item"><a href="{% url 'dashboard' %}" class="text-decoration-none">Dashboard</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Inventory Catalog</li>
+    </ol>
+</nav>
+
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Laboratory Equipment Catalog</h2>
+        <p class="text-muted small mb-0">
+            Browse department equipment by category across {{ portal_department.name|default:"Dept. of Artificial Intelligence & Machine Learning" }}.
+        </p>
+    </div>
+    <a href="{% url 'maintenance:report_problem' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <i class="bi bi-exclamation-triangle me-1"></i>Report a Lab Problem
+    </a>
+</div>
+
+<!-- Compact Summary Strip -->
+<div class="row g-3 mb-4">
+    <div class="col-sm-4">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Categories</span>
+                <i class="bi bi-grid-3x3-gap text-cyan-dark fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ categories_count }}</div>
+        </div>
+    </div>
+    <div class="col-sm-4">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Total Units</span>
+                <i class="bi bi-box-seam text-navy fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_physical_units }}</div>
+        </div>
+    </div>
+    <div class="col-sm-4">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Available Units</span>
+                <i class="bi bi-check-circle text-success fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ available_physical_units }}</div>
+            <small class="text-muted">In active laboratories</small>
+        </div>
+    </div>
+</div>
+
+<!-- Search & Filters -->
+<div class="drlms-card p-3 mb-4">
+    <form method="get" class="row g-2 align-items-end">
+        <div class="col-md-4">
+            <label for="id_q" class="form-label small fw-semibold text-muted">Search Equipment</label>
+            <input id="id_q" type="text" name="q" value="{{ search_query }}" class="form-control form-control-sm" placeholder="Equipment name, brand, model, or category...">
+        </div>
+        <div class="col-md-4">
+            <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
+            <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
+                <option value="">All Laboratories</option>
+                {% for lab in laboratories %}
+                    <option value="{{ lab.pk }}" {% if selected_laboratory == lab.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ lab.name }} (Room {{ lab.room_number }})
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-4">
+            <label for="id_category" class="form-label small fw-semibold text-muted">Category</label>
+            <select id="id_category" name="category" class="form-select form-select-sm">
+                <option value="">All Categories</option>
+                {% for cat in categories %}
+                    <option value="{{ cat.slug }}" {% if selected_category == cat.slug or selected_category == cat.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ cat.name }}
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-12 d-flex flex-wrap justify-content-end gap-2 mt-2">
+            <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-secondary" title="Clear Filters">
+                <i class="bi bi-x-circle me-1"></i>Clear
+            </a>
+            <button type="submit" class="btn btn-sm drlms-btn-navy fw-semibold px-3">
+                <i class="bi bi-funnel me-1"></i>Apply Filters
+            </button>
+        </div>
+    </form>
+</div>
+
+{% if invalid_laboratory %}
+    <div class="alert alert-warning border small mb-4" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>
+        The selected laboratory filter is invalid. Please choose a laboratory from the dropdown above.
+    </div>
+{% endif %}
+
+{% if invalid_category %}
+    <div class="alert alert-warning border small mb-4" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>
+        The selected category filter is invalid. Please choose a category from the dropdown above.
+    </div>
+{% endif %}
+
+{% if not is_student_filtered %}
+    <!-- Category Summary Card Grid (initial landing state) -->
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h5 class="fw-bold text-navy mb-0"><i class="bi bi-grid-fill me-2 text-cyan-dark"></i>Browse by Category</h5>
+        <span class="small text-muted">Select a category to explore available resources</span>
+    </div>
+
+    <div class="row g-3 mb-4">
+        {% for cat in category_summaries %}
+            <div class="col-md-6 col-xl-4">
+                <div class="drlms-card p-4 h-100 d-flex flex-column">
+                    <div class="d-flex justify-content-between align-items-start gap-2 mb-3">
+                        <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center flex-shrink-0">
+                            <i class="bi {{ cat.icon }} fs-5"></i>
+                        </span>
+                        <span class="badge drlms-navy-badge">{{ cat.record_count }} record{{ cat.record_count|pluralize }}</span>
+                    </div>
+
+                    <h5 class="fw-bold text-navy mb-1">{{ cat.name }}</h5>
+                    <p class="text-muted small mb-3">
+                        {{ cat.description|default:"Department laboratory equipment category." }}
+                    </p>
+
+                    {% if cat.sample_items %}
+                        <p class="small text-muted mb-3">
+                            <span class="fw-semibold text-navy">Includes:</span>
+                            {{ cat.sample_items|join:", " }}{% if cat.record_count > cat.sample_items|length %}, &hellip;{% endif %}
+                        </p>
+                    {% endif %}
+
+                    <div class="rounded-2 border drlms-surface-muted p-2 px-3 mb-3 small d-flex justify-content-between align-items-center">
+                        <div>
+                            <div class="text-muted" style="font-size: 0.72rem;">AVAILABLE / TOTAL</div>
+                            <div class="fw-bold text-navy">{{ cat.available_units }} / {{ cat.total_units }} units</div>
+                        </div>
+                        {% if cat.available_units > 0 %}
+                            <span class="badge bg-success badge-status">Available</span>
+                        {% else %}
+                            <span class="badge bg-secondary badge-status">Unavailable</span>
+                        {% endif %}
+                    </div>
+
+                    <div class="mb-3">
+                        <div class="small text-muted mb-1"><i class="bi bi-geo-alt me-1 text-cyan-dark"></i>Locations</div>
+                        <div class="d-flex flex-wrap gap-1">
+                            {% for lab in cat.laboratories %}
+                                <span class="badge bg-light text-dark border fw-normal" title="{{ lab.name }}">
+                                    {{ lab.name }} ({{ lab.room_number }}){% if not lab.is_active %} <span class="badge bg-secondary ms-1">Inactive</span>{% endif %}
+                                </span>
+                            {% empty %}
+                                <span class="small text-muted">—</span>
+                            {% endfor %}
+                        </div>
+                    </div>
+
+                    <a href="{% url 'inventory:category_detail' cat.slug %}{% if selected_laboratory and not invalid_laboratory %}?laboratory={{ selected_laboratory|urlencode }}{% endif %}" class="btn btn-sm drlms-btn-navy fw-semibold mt-auto">
+                        Explore Category <i class="bi bi-arrow-right ms-1"></i>
+                    </a>
+                </div>
+            </div>
+        {% empty %}
+            <div class="col-12">
+                <div class="drlms-card p-4 text-center text-muted small">
+                    <i class="bi bi-info-circle me-1"></i>No equipment categories match the selected laboratory filter.
+                    <div class="mt-2">
+                        <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-secondary">Clear Filters</a>
+                    </div>
+                </div>
+            </div>
+        {% endfor %}
+    </div>
+{% else %}
+    <!-- Filtered / Search Results as Responsive Resource Cards -->
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <h5 class="fw-bold text-navy mb-0"><i class="bi bi-search me-2 text-cyan-dark"></i>Matching Equipment</h5>
+        <div class="d-flex align-items-center gap-2">
+            <span class="badge drlms-navy-badge">
+                {% if is_paginated %}{{ page_obj.paginator.count }}{% else %}{{ resource_cards|length }}{% endif %} matching
+            </span>
+            <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-secondary">Clear Filters</a>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-4">
+        {% for card in resource_cards %}
+            <div class="col-md-6 col-xl-4">
+                <div class="drlms-card p-4 h-100 d-flex flex-column">
+                    <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                        <a href="{% url 'inventory:category_detail' card.category_slug %}" class="badge bg-light text-dark border text-decoration-none">
+                            {{ card.category_name }}
+                        </a>
+                        {% if card.is_available %}
+                            <span class="badge bg-success badge-status">{{ card.status_label }}</span>
+                        {% else %}
+                            <span class="badge bg-secondary badge-status">{{ card.status_label }}</span>
+                        {% endif %}
+                    </div>
+
+                    <h6 class="fw-bold text-navy mb-1">{{ card.name }}</h6>
+                    {% if card.brand_model %}
+                        <div class="small text-muted mb-2">{{ card.brand_model }}</div>
+                    {% endif %}
+                    <p class="small text-muted mb-3">{{ card.specifications_display }}</p>
+
+                    <div class="mt-auto pt-2 border-top small">
+                        <div class="d-flex justify-content-between align-items-center mb-1">
+                            <span class="text-muted"><i class="bi bi-building me-1 text-cyan-dark"></i>Location</span>
+                            <span class="fw-semibold text-navy text-end">{{ card.laboratory_name }} (Room {{ card.laboratory_room }})</span>
+                        </div>
+                        <div class="d-flex justify-content-between align-items-center">
+                            <span class="text-muted"><i class="bi bi-layers me-1 text-cyan-dark"></i>Available / Total</span>
+                            <span class="fw-bold text-navy">{{ card.available_quantity }} / {{ card.total_quantity }}</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        {% empty %}
+            <div class="col-12">
+                <div class="drlms-card p-4 text-center text-muted small">
+                    <i class="bi bi-info-circle me-1"></i>No equipment matched your search or filter criteria.
+                    <div class="mt-2">
+                        <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-secondary">Browse All Categories</a>
+                    </div>
+                </div>
+            </div>
+        {% endfor %}
+    </div>
+
+    {% if is_paginated %}
+        <nav aria-label="Equipment search pagination" class="mb-4">
+            <ul class="pagination pagination-sm justify-content-center mb-0">
+                {% if page_obj.has_previous %}
+                    <li class="page-item">
+                        <a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}{% if selected_laboratory %}&amp;laboratory={{ selected_laboratory|urlencode }}{% endif %}{% if selected_category %}&amp;category={{ selected_category|urlencode }}{% endif %}{% if selected_status %}&amp;status={{ selected_status|urlencode }}{% endif %}">
+                            Previous
+                        </a>
+                    </li>
+                {% else %}
+                    <li class="page-item disabled"><span class="page-link">Previous</span></li>
+                {% endif %}
+                <li class="page-item disabled">
+                    <span class="page-link">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+                </li>
+                {% if page_obj.has_next %}
+                    <li class="page-item">
+                        <a class="page-link" href="?page={{ page_obj.next_page_number }}{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}{% if selected_laboratory %}&amp;laboratory={{ selected_laboratory|urlencode }}{% endif %}{% if selected_category %}&amp;category={{ selected_category|urlencode }}{% endif %}{% if selected_status %}&amp;status={{ selected_status|urlencode }}{% endif %}">
+                            Next
+                        </a>
+                    </li>
+                {% else %}
+                    <li class="page-item disabled"><span class="page-link">Next</span></li>
+                {% endif %}
+            </ul>
+        </nav>
+    {% endif %}
+{% endif %}
+
+<!-- Collapsed Installed Software Reference (no licensing or administrative details) -->
+<div class="accordion drlms-card overflow-hidden" id="installedSoftwareAccordion">
+    <div class="accordion-item border-0">
+        <h2 class="accordion-header" id="installedSoftwareHeading">
+            <button
+                class="accordion-button collapsed drlms-surface-muted fw-bold text-navy shadow-none"
+                type="button"
+                data-bs-toggle="collapse"
+                data-bs-target="#installedSoftwareCollapse"
+                aria-expanded="false"
+                aria-controls="installedSoftwareCollapse"
+            >
+                <i class="bi bi-window-stack me-2 text-cyan-dark"></i>
+                Installed Software Information
+                <span class="badge bg-light text-dark border ms-2">{{ installed_software_list|length }} entries</span>
+            </button>
+        </h2>
+        <div
+            id="installedSoftwareCollapse"
+            class="accordion-collapse collapse"
+            aria-labelledby="installedSoftwareHeading"
+            data-bs-parent="#installedSoftwareAccordion"
+        >
+            <div class="accordion-body p-0">
+                <div class="px-3 py-2 border-bottom small text-muted bg-white">
+                    Reference catalogue of software listed per laboratory. Software records do not affect physical equipment counts.
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0">
+                        <thead>
+                            <tr>
+                                <th>Software Name</th>
+                                <th>Version</th>
+                                <th>Laboratory</th>
+                                <th>Notes</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for sw in installed_software_list %}
+                                <tr>
+                                    <td class="fw-semibold text-navy">{{ sw.name }}</td>
+                                    <td class="small">{{ sw.version|default:"—" }}</td>
+                                    <td class="small">{{ sw.laboratory_name }} (Room {{ sw.laboratory_room }})</td>
+                                    <td class="small text-muted">{{ sw.notes|default:"—" }}</td>
+                                </tr>
+                            {% empty %}
+                                <tr>
+                                    <td colspan="4" class="text-center text-muted py-3 small">
+                                        No installed software records found for the selected filter.
+                                    </td>
+                                </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

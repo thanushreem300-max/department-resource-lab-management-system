@@ -1,10 +1,15 @@
+from decimal import Decimal
+import datetime
+
 from django.core.management import call_command
 from django.db.models import Sum
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
+from django.db import connection
 from django.urls import reverse
 
-from apps.departments.models import Laboratory
-from apps.inventory.models import InstalledSoftware, Resource
+from apps.departments.models import Department, Laboratory
+from apps.inventory.models import InstalledSoftware, Resource, ResourceCategory
 from apps.users.models import User
 
 
@@ -195,3 +200,338 @@ class InventoryCatalogAndSeedTests(TestCase):
             sw for sw in admin_catalog_resp.context['installed_software_list'] if sw['name'] == 'MATLAB'
         )
         self.assertEqual(matlab_entry['license_type'], 'Campus Volume')
+
+
+class StudentCategoryInventoryTests(TestCase):
+    """Tests for Student category-based catalog, category detail cards, privacy, and efficiency."""
+
+    def setUp(self):
+        call_command('seed_aiml_inventory')
+        self.dept = Department.objects.get(code='AIML')
+        self.lab_a = Laboratory.objects.get(room_number='721A')
+        self.lab_b = Laboratory.objects.get(room_number='721B')
+        self.cat_computers = ResourceCategory.objects.get(slug='computer-equipment')
+        self.cat_electronics = ResourceCategory.objects.get(slug='electronics-embedded-equipment')
+        self.consumable_cat = ResourceCategory.objects.create(
+            name='Lab Consumables',
+            slug='lab-consumables',
+            description='Consumable supplies',
+            is_consumable=True,
+        )
+
+        self.student = User.objects.create_user(
+            username='cat_student',
+            email='cat_student@college.edu',
+            university_id='1BI22AI701',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept,
+            must_change_password=False,
+        )
+        self.faculty = User.objects.create_user(
+            username='cat_faculty',
+            email='cat_faculty@college.edu',
+            university_id='FAC-CAT-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept,
+            must_change_password=False,
+        )
+        self.incharge = User.objects.create_user(
+            username='cat_incharge',
+            email='cat_incharge@college.edu',
+            university_id='STF-CAT-01',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept,
+            must_change_password=False,
+        )
+        self.admin = User.objects.create_user(
+            username='cat_admin',
+            email='cat_admin@college.edu',
+            university_id='ADM-CAT-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            department=self.dept,
+            must_change_password=False,
+        )
+
+        # Attach sensitive admin-only fields to verify they never leak to Students.
+        self.sensitive_res = Resource.objects.get(asset_tag='BIT-AIML-721A-01')
+        self.sensitive_res.serial_number = 'SN-SECRET-998877'
+        self.sensitive_res.purchase_cost = Decimal('123456.78')
+        self.sensitive_res.purchase_date = datetime.date(2024, 1, 15)
+        self.sensitive_res.warranty_expiry = datetime.date(2027, 1, 15)
+        self.sensitive_res.storage_location = 'Locked Cabinet Z-9'
+        self.sensitive_res.save()
+
+    def test_student_catalog_category_landing_privacy_and_collapsed_software(self):
+        InstalledSoftware.objects.create(
+            laboratory=self.lab_a,
+            name='MATLAB',
+            version='R2024a',
+            license_type='Campus Volume',
+            notes='Lab numerical suite',
+        )
+        self.client.force_login(self.student)
+        resp = self.client.get(reverse('inventory:resource_list'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTemplateUsed(resp, 'inventory/student_catalog.html')
+
+        self.assertFalse(resp.context['is_student_filtered'])
+        self.assertEqual(resp.context['resource_cards'], [])
+        summaries = resp.context['category_summaries']
+        self.assertEqual(len(summaries), 6)
+        self.assertEqual(sum(c['record_count'] for c in summaries), 26)
+        self.assertEqual(sum(c['total_units'] for c in summaries), 174)
+        self.assertEqual(sum(c['available_units'] for c in summaries), 174)
+        self.assertEqual(resp.context['categories_count'], 6)
+        self.assertEqual(resp.context['total_physical_units'], 174)
+        self.assertEqual(resp.context['available_physical_units'], 174)
+
+        # Software accordion stays collapsed by default with zero licensing data.
+        self.assertContains(resp, 'id="installedSoftwareCollapse"')
+        self.assertContains(resp, 'accordion-collapse collapse')
+        self.assertNotContains(resp, 'accordion-collapse collapse show')
+        self.assertNotContains(resp, 'License Type')
+        self.assertNotContains(resp, 'Campus Volume')
+
+        # Sensitive operational/financial fields are hidden from Students.
+        for secret in (
+            'BIT-AIML-721A-01',
+            'SN-SECRET-998877',
+            '123456.78',
+            'Locked Cabinet Z-9',
+            'Request Resource',
+            '/manage/',
+        ):
+            self.assertNotContains(resp, secret)
+
+    def test_student_catalog_filters_search_and_malformed_uuid_handling(self):
+        self.client.force_login(self.student)
+        url = reverse('inventory:resource_list')
+
+        # Lab filter keeps category card mode and excludes categories absent from Lab A.
+        lab_a_resp = self.client.get(url, {'laboratory': str(self.lab_a.pk)})
+        self.assertEqual(lab_a_resp.status_code, 200)
+        self.assertFalse(lab_a_resp.context['is_student_filtered'])
+        lab_a_slugs = {c['slug'] for c in lab_a_resp.context['category_summaries']}
+        self.assertIn('computer-equipment', lab_a_slugs)
+        self.assertNotIn('electronics-embedded-equipment', lab_a_slugs)
+        self.assertNotIn('printers-peripherals', lab_a_slugs)
+
+        # Keyword search switches to paginated resource cards.
+        search_resp = self.client.get(url, {'q': 'Oscilloscope'})
+        self.assertEqual(search_resp.status_code, 200)
+        self.assertTrue(search_resp.context['is_student_filtered'])
+        self.assertEqual(len(search_resp.context['resource_cards']), 1)
+        self.assertEqual(search_resp.context['resource_cards'][0]['name'], 'Oscilloscope')
+
+        # Students cannot probe internal asset tags via search.
+        tag_probe = self.client.get(url, {'q': 'BIT-AIML-721A-01'})
+        self.assertEqual(tag_probe.status_code, 200)
+        self.assertEqual(tag_probe.context['resource_cards'], [])
+
+        # Category slug filter works cleanly.
+        slug_resp = self.client.get(url, {'category': 'computer-equipment'})
+        self.assertEqual(slug_resp.status_code, 200)
+        self.assertTrue(slug_resp.context['is_student_filtered'])
+        self.assertEqual(slug_resp.context['total_physical_units'], 68)
+
+        # Malformed UUID and unknown category fail safely (HTTP 200, no 500).
+        bad_lab = self.client.get(url, {'laboratory': 'not-a-uuid'})
+        self.assertEqual(bad_lab.status_code, 200)
+        self.assertTrue(bad_lab.context['invalid_laboratory'])
+        self.assertEqual(bad_lab.context['category_summaries'], [])
+
+        bad_cat = self.client.get(url, {'category': 'does-not-exist'})
+        self.assertEqual(bad_cat.status_code, 200)
+        self.assertEqual(bad_cat.context['resource_cards'], [])
+
+    def test_category_detail_cards_filters_pagination_and_404s(self):
+        # Add 10 extra electronics items (total 20 in category -> 2 pages at 12/page).
+        for idx in range(1, 11):
+            Resource.objects.create(
+                name=f'Sensor Module {idx:02d}',
+                asset_tag=f'BIT-TEST-EL-{idx:02d}',
+                category=self.cat_electronics,
+                laboratory=self.lab_b,
+                brand='TestBrand',
+                model_number=f'TM-{idx:02d}',
+                specifications={'summary': f'Test spec {idx}'},
+                quantity=2,
+                available_quantity=2 if idx % 2 == 0 else 0,
+                status=Resource.ResourceStatus.AVAILABLE if idx % 2 == 0 else Resource.ResourceStatus.IN_MAINTENANCE,
+                condition=Resource.Condition.GOOD,
+                storage_location='Hidden Shelf',
+            )
+
+        self.client.force_login(self.student)
+        detail_url = reverse('inventory:category_detail', args=['electronics-embedded-equipment'])
+
+        # Page 1 shows 12 cards; totals aggregate all 20 records.
+        p1 = self.client.get(detail_url)
+        self.assertEqual(p1.status_code, 200)
+        self.assertTemplateUsed(p1, 'inventory/category_detail.html')
+        self.assertTrue(p1.context['is_paginated'])
+        self.assertEqual(len(p1.context['resource_cards']), 12)
+        self.assertEqual(p1.context['matching_records_count'], 20)
+        self.assertNotContains(p1, 'BIT-TEST-EL-01')
+        self.assertNotContains(p1, 'Hidden Shelf')
+
+        # Page 2 shows remaining 8 cards and preserves active query parameters.
+        filtered_p1 = self.client.get(
+            detail_url,
+            {'laboratory': str(self.lab_b.pk), 'availability': 'available', 'q': 'Sensor'},
+        )
+        self.assertEqual(filtered_p1.status_code, 200)
+        self.assertEqual(filtered_p1.context['matching_records_count'], 5)
+
+        unavail_resp = self.client.get(detail_url, {'availability': 'unavailable'})
+        self.assertEqual(unavail_resp.status_code, 200)
+        self.assertEqual(unavail_resp.context['matching_records_count'], 5)
+
+        # Pagination link preserves query parameters when > 12 match.
+        p1_with_lab = self.client.get(detail_url, {'laboratory': str(self.lab_b.pk)})
+        self.assertContains(p1_with_lab, f'page=2&amp;laboratory={self.lab_b.pk}')
+        p2 = self.client.get(detail_url, {'page': 2, 'laboratory': str(self.lab_b.pk)})
+        self.assertEqual(p2.status_code, 200)
+        self.assertEqual(len(p2.context['resource_cards']), 8)
+
+        # Malformed laboratory UUID returns HTTP 200 safely.
+        bad_lab = self.client.get(detail_url, {'laboratory': 'invalid-uuid'})
+        self.assertEqual(bad_lab.status_code, 200)
+        self.assertTrue(bad_lab.context['invalid_laboratory'])
+        self.assertEqual(bad_lab.context['resource_cards'], [])
+
+        # Unknown and consumable category slugs return 404.
+        self.assertEqual(
+            self.client.get(reverse('inventory:category_detail', args=['nonexistent-cat'])).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(reverse('inventory:category_detail', args=[self.consumable_cat.slug])).status_code,
+            404,
+        )
+
+    def test_inactive_laboratory_excluded_from_available_unit_counts(self):
+        inactive_lab = Laboratory.objects.create(
+            department=self.dept,
+            name='Closed Lab',
+            code='AIML-LAB-CLOSED',
+            building='Block Z',
+            room_number='999',
+            seating_capacity=10,
+            total_workstations=10,
+            is_active=False,
+        )
+        Resource.objects.create(
+            name='Stored Desktop',
+            asset_tag='BIT-CLOSED-01',
+            category=self.cat_computers,
+            laboratory=inactive_lab,
+            quantity=10,
+            available_quantity=10,
+            status=Resource.ResourceStatus.AVAILABLE,
+            condition=Resource.Condition.GOOD,
+            storage_location='Room 999',
+        )
+
+        self.client.force_login(self.student)
+        landing = self.client.get(reverse('inventory:resource_list'))
+        self.assertEqual(landing.status_code, 200)
+        self.assertEqual(landing.context['total_physical_units'], 184)
+        self.assertEqual(landing.context['available_physical_units'], 174)
+
+        comp_cat = next(c for c in landing.context['category_summaries'] if c['slug'] == 'computer-equipment')
+        self.assertEqual(comp_cat['total_units'], 78)
+        self.assertEqual(comp_cat['available_units'], 68)
+        self.assertContains(landing, 'Closed Lab (999)')
+        self.assertContains(landing, 'badge bg-secondary ms-1">Inactive</span>')
+
+        detail = self.client.get(reverse('inventory:category_detail', args=['computer-equipment']))
+        self.assertEqual(detail.context['total_physical_units'], 78)
+        self.assertEqual(detail.context['available_physical_units'], 68)
+        closed_card = next(c for c in detail.context['resource_cards'] if c['name'] == 'Stored Desktop')
+        self.assertFalse(closed_card['is_available'])
+        self.assertEqual(closed_card['available_quantity'], 0)
+        self.assertEqual(closed_card['status_label'], 'Lab Inactive')
+
+    def test_active_lab_zero_available_quantity_displays_unavailable_badge(self):
+        Resource.objects.create(
+            name='Zero-Stock Workstation Batch',
+            asset_tag='BIT-ZERO-01',
+            category=self.cat_computers,
+            laboratory=self.lab_a,
+            quantity=5,
+            available_quantity=0,
+            status=Resource.ResourceStatus.AVAILABLE,
+            condition=Resource.Condition.GOOD,
+            storage_location='Room 721A',
+        )
+
+        self.client.force_login(self.student)
+        detail = self.client.get(
+            reverse('inventory:category_detail', args=['computer-equipment']),
+            {'q': 'Zero-Stock Workstation Batch'},
+        )
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(len(detail.context['resource_cards']), 1)
+        card = detail.context['resource_cards'][0]
+        self.assertFalse(card['is_available'])
+        self.assertEqual(card['available_quantity'], 0)
+        self.assertEqual(card['total_quantity'], 5)
+        self.assertEqual(card['status_label'], 'Unavailable')
+        self.assertContains(detail, '<span class="badge bg-secondary badge-status flex-shrink-0">Unavailable</span>', html=True)
+        self.assertNotContains(detail, 'BIT-ZERO-01')
+
+        # Also appears under Currently Unavailable filter (and not Available Only)
+        unavail = self.client.get(
+            reverse('inventory:category_detail', args=['computer-equipment']),
+            {'q': 'Zero-Stock Workstation Batch', 'availability': 'unavailable'},
+        )
+        self.assertEqual(len(unavail.context['resource_cards']), 1)
+        avail = self.client.get(
+            reverse('inventory:category_detail', args=['computer-equipment']),
+            {'q': 'Zero-Stock Workstation Batch', 'availability': 'available'},
+        )
+        self.assertEqual(avail.context['resource_cards'], [])
+
+    def test_non_student_roles_and_anonymous_preserved_and_no_n_plus_one(self):
+        # Anonymous redirects to login on both catalog and category detail.
+        self.assertEqual(self.client.get(reverse('inventory:resource_list')).status_code, 302)
+        self.assertEqual(
+            self.client.get(reverse('inventory:category_detail', args=['computer-equipment'])).status_code,
+            302,
+        )
+
+        # Faculty, Lab In-Charge, and Admin keep the existing resource_list.html experience.
+        for staff_user in (self.faculty, self.incharge, self.admin):
+            self.client.force_login(staff_user)
+            resp = self.client.get(reverse('inventory:resource_list'))
+            self.assertEqual(resp.status_code, 200)
+            self.assertTemplateUsed(resp, 'inventory/resource_list.html')
+            self.assertContains(resp, 'BIT-AIML-721A-01')
+
+        # Student category landing query count stays constant when extra resources are added (no N+1).
+        self.client.force_login(self.student)
+        with CaptureQueriesContext(connection) as q_before:
+            self.client.get(reverse('inventory:resource_list'))
+
+        for idx in range(5):
+            Resource.objects.create(
+                name=f'Extra Device {idx}',
+                asset_tag=f'BIT-EXTRA-{idx:02d}',
+                category=self.cat_computers,
+                laboratory=self.lab_a,
+                quantity=1,
+                available_quantity=1,
+                status=Resource.ResourceStatus.AVAILABLE,
+                condition=Resource.Condition.GOOD,
+                storage_location='Room 721A',
+            )
+
+        with CaptureQueriesContext(connection) as q_after:
+            self.client.get(reverse('inventory:resource_list'))
+
+        self.assertEqual(len(q_after), len(q_before))
