@@ -24,6 +24,11 @@
         </p>
     </div>
     <div class="d-flex flex-wrap gap-2">
+        {% if can_verify_workstation %}
+            <a href="{% url 'workstations:workstation_verify' workstation.pk %}" class="btn btn-sm btn-success fw-semibold">
+                <i class="bi bi-clipboard-check me-1"></i>Verify Workstation
+            </a>
+        {% endif %}
         {% if can_manage_workstation %}
             <a href="{% url 'workstations:workstation_edit' workstation.pk %}" class="btn btn-sm drlms-btn-navy fw-semibold">
                 <i class="bi bi-pencil-square me-1"></i>Edit Details
@@ -121,6 +126,136 @@
                 </dl>
             </div>
         </div>
+    </div>
+</div>
+
+<!-- Compliance & Latest Verification Card -->
+<div class="drlms-card mt-4">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <h6 class="fw-bold text-navy mb-0">
+            <i class="bi bi-shield-check me-2 text-cyan-dark"></i>Software Compliance &amp; Latest Verification
+        </h6>
+        {% if is_decommissioned %}
+            <span class="badge bg-dark badge-status">Excluded (Decommissioned)</span>
+        {% elif compliance_result.state == 'COMPLIANT' %}
+            <span class="badge bg-success badge-status">{{ compliance_state_label }}</span>
+        {% elif compliance_result.state == 'NON_COMPLIANT' %}
+            <span class="badge bg-danger badge-status">{{ compliance_state_label }}</span>
+        {% elif compliance_result.state == 'NOT_YET_VERIFIED' %}
+            <span class="badge bg-warning text-dark badge-status">{{ compliance_state_label }}</span>
+        {% else %}
+            <span class="badge bg-secondary badge-status">{{ compliance_state_label }}</span>
+        {% endif %}
+    </div>
+    <div class="p-4">
+        <div class="row g-4">
+            <div class="col-md-6">
+                <dl class="row small mb-0">
+                    <dt class="col-sm-5 text-muted mb-2">Current State</dt>
+                    <dd class="col-sm-7 fw-semibold text-navy mb-2">
+                        {{ compliance_state_label }}{% if is_decommissioned %} <span class="text-muted fw-normal">(excluded from active totals)</span>{% endif %}
+                    </dd>
+
+                    <dt class="col-sm-5 text-muted mb-2">Classification Reason</dt>
+                    <dd class="col-sm-7 mb-2">{{ compliance_reason_label }}</dd>
+
+                    {% if compliance_result.unsatisfied_requirements %}
+                        <dt class="col-sm-5 text-muted mb-0">Unsatisfied Mandatory</dt>
+                        <dd class="col-sm-7 mb-0">
+                            <ul class="mb-0 ps-3 text-danger">
+                                {% for req_name in compliance_result.unsatisfied_requirements %}
+                                    <li>{{ req_name }}</li>
+                                {% endfor %}
+                            </ul>
+                        </dd>
+                    {% endif %}
+                </dl>
+            </div>
+            <div class="col-md-6">
+                {% if compliance_result.latest_verification %}
+                    {% with latest=compliance_result.latest_verification %}
+                    <dl class="row small mb-0">
+                        <dt class="col-sm-5 text-muted mb-2">Latest Verification</dt>
+                        <dd class="col-sm-7 mb-2">
+                            <a href="{% url 'workstations:verification_detail' workstation.pk latest.pk %}" class="fw-semibold text-navy text-decoration-none">
+                                {{ latest.verified_at|date:"d M Y, H:i" }}
+                            </a>
+                        </dd>
+
+                        <dt class="col-sm-5 text-muted mb-2">Confirmed OS Snapshot</dt>
+                        <dd class="col-sm-7 mb-2">{{ latest.get_os_family_snapshot_display }}</dd>
+
+                        <dt class="col-sm-5 text-muted mb-2">Historical Result</dt>
+                        <dd class="col-sm-7 mb-2">{{ latest.get_overall_result_display }}</dd>
+
+                        <dt class="col-sm-5 text-muted mb-2">Verified By</dt>
+                        <dd class="col-sm-7 mb-2">{{ latest_verifier_display|default:"account removed" }}</dd>
+
+                        <dt class="col-sm-5 text-muted mb-0">Remarks</dt>
+                        <dd class="col-sm-7 text-muted mb-0">{{ latest.remarks|default:"—" }}</dd>
+                    </dl>
+                    {% endwith %}
+                {% else %}
+                    <p class="small text-muted mb-0">
+                        <i class="bi bi-info-circle me-1"></i>No verification inspection has been recorded for this workstation yet.
+                    </p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Verification History (read-only immutable snapshots) -->
+<div class="drlms-card mt-4">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-clock-history me-2 text-cyan-dark"></i>Verification History</h6>
+        <span class="badge bg-light text-dark border">Latest {{ recent_verifications|length }}</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Verified At</th>
+                    <th>Confirmed OS</th>
+                    <th>Historical Result</th>
+                    <th>Verified By</th>
+                    <th>Remarks</th>
+                    <th class="text-end">Snapshot</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in recent_verifications %}
+                    {% with v=item.verification %}
+                    <tr>
+                        <td class="small text-muted text-nowrap">{{ v.verified_at|date:"d M Y, H:i" }}</td>
+                        <td class="small">{{ v.get_os_family_snapshot_display }}</td>
+                        <td>
+                            {% if v.overall_result == 'COMPLIANT' %}
+                                <span class="badge bg-success badge-status">{{ v.get_overall_result_display }}</span>
+                            {% elif v.overall_result == 'NON_COMPLIANT' %}
+                                <span class="badge bg-danger badge-status">{{ v.get_overall_result_display }}</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status">{{ v.get_overall_result_display }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="small fw-semibold text-navy">{{ item.verifier_display }}</td>
+                        <td class="small text-muted">{{ v.remarks|default:"—"|truncatechars:80 }}</td>
+                        <td class="text-end text-nowrap">
+                            <a href="{% url 'workstations:verification_detail' workstation.pk v.pk %}" class="btn btn-sm btn-outline-secondary">
+                                View Snapshot
+                            </a>
+                        </td>
+                    </tr>
+                    {% endwith %}
+                {% empty %}
+                    <tr>
+                        <td colspan="6" class="text-center text-muted py-4 small">
+                            No verification snapshots recorded for this workstation yet.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
     </div>
 </div>
 

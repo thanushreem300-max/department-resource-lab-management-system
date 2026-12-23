@@ -1,0 +1,194 @@
+{% extends 'base.html' %}
+
+{% block title %}Verify {{ workstation.code }} | Workstations | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">
+            <i class="bi bi-clipboard-check me-2 text-cyan-dark"></i>Verify Workstation: {{ workstation.code }}
+        </h2>
+        <p class="text-muted small mb-0">
+            {{ workstation.laboratory.name }} ({{ workstation.laboratory.code }})
+            &bull; Asset Tag: {{ workstation.resource.asset_tag }}
+            &bull; Recorded OS: {{ workstation.get_os_family_display }}
+        </p>
+    </div>
+    <a href="{% url 'workstations:workstation_detail' workstation.pk %}" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-arrow-left me-1"></i>Back to Workstation
+    </a>
+</div>
+
+{% if is_decommissioned %}
+    <div class="drlms-card p-4">
+        <div class="alert alert-warning border mb-0">
+            <i class="bi bi-exclamation-triangle-fill me-2"></i>
+            This workstation is currently <strong>Decommissioned / Retired</strong> and cannot be verified.
+            Reactivate it through the workstation status workflow before recording a new verification.
+        </div>
+    </div>
+{% else %}
+    <!-- Step 1: Select or Change Confirmed OS (GET reloads authoritative server checklist) -->
+    <div class="drlms-card p-3 mb-4">
+        <form method="get" class="row g-2 align-items-end">
+            <div class="col-md-5 col-lg-4">
+                <label for="id_os_family" class="form-label small fw-semibold text-navy">
+                    Step 1 &mdash; Confirmed Operating System
+                </label>
+                <select id="id_os_family" name="os_family" class="form-select form-select-sm" required>
+                    <option value="">Select confirmed OS...</option>
+                    {% for value, label in os_form.fields.confirmed_os_family.choices %}
+                        {% if value %}
+                            <option value="{{ value }}" {% if selected_os == value %}selected{% endif %}>{{ label }}</option>
+                        {% endif %}
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-md-auto">
+                <button type="submit" class="btn btn-sm drlms-btn-navy fw-semibold">
+                    <i class="bi bi-arrow-repeat me-1"></i>{% if selected_os %}Reload Checklist{% else %}Load Checklist{% endif %}
+                </button>
+            </div>
+            {% if os_form.confirmed_os_family.errors %}
+                <div class="col-12 text-danger small mt-1">
+                    {{ os_form.confirmed_os_family.errors|striptags }}
+                </div>
+            {% endif %}
+        </form>
+        <div class="form-text small mt-2">
+            Changing the OS reloads the authoritative software requirement checklist from the server.
+            The workstation's OS will be updated only when you submit the completed verification.
+        </div>
+    </div>
+
+    {% if stale_warning %}
+        <div class="alert alert-warning border small mb-4" role="alert">
+            <i class="bi bi-exclamation-circle-fill me-1"></i>{{ stale_warning }}
+        </div>
+    {% endif %}
+
+    {% if selected_os %}
+        <div class="drlms-card">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <h6 class="fw-bold text-navy mb-0">
+                    <i class="bi bi-list-check me-2 text-cyan-dark"></i>Step 2 &mdash; Server-Generated Checklist ({{ selected_os_label }})
+                </h6>
+                <span class="badge drlms-navy-badge">{{ checklist_rows|length }} item{{ checklist_rows|length|pluralize }}</span>
+            </div>
+            <div class="p-4">
+                <form method="post" novalidate>
+                    {% csrf_token %}
+                    {{ header_form.confirmed_os_family }}
+                    <input type="hidden" name="checklist_token" value="{{ checklist_token }}">
+
+                    {% if header_form.non_field_errors %}
+                        <div class="alert alert-danger small py-2 mb-3" role="alert">
+                            {% for err in header_form.non_field_errors %}
+                                <div><i class="bi bi-exclamation-triangle-fill me-1"></i>{{ err }}</div>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+
+                    {% if checklist_empty %}
+                        <div class="alert alert-info border small mb-3">
+                            <i class="bi bi-info-circle me-1"></i>
+                            No active software requirements currently apply to this workstation for <strong>{{ selected_os_label }}</strong>.
+                            Submitting will confirm the operating system and record an immutable snapshot with result
+                            <strong>Requirements Not Configured</strong>.
+                            <a href="{% url 'workstations:requirement_list' %}?laboratory={{ workstation.laboratory_id }}" class="ms-1 fw-semibold">Manage Software Requirements</a>
+                        </div>
+                    {% else %}
+                        <div class="table-responsive mb-4">
+                            <table class="table align-middle mb-0">
+                                <thead>
+                                    <tr>
+                                        <th style="min-width: 210px;">Software Requirement</th>
+                                        <th style="min-width: 110px;">Level</th>
+                                        <th style="min-width: 165px;">Result</th>
+                                        <th style="min-width: 150px;">Observed Version</th>
+                                        <th style="min-width: 180px;">Item Remarks</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {% for row in checklist_rows %}
+                                        {% with req=row.requirement f=row.form %}
+                                        <tr>
+                                            <td>
+                                                <div class="fw-semibold text-navy">{{ req.software_name }}</div>
+                                                <div class="small text-muted">
+                                                    {% if req.expected_version %}Expected: {{ req.expected_version }}{% else %}Any version{% endif %}
+                                                    &bull; {{ req.get_applicable_os_family_display }}
+                                                </div>
+                                            </td>
+                                            <td>
+                                                {% if req.is_mandatory %}
+                                                    <span class="badge drlms-navy-badge">Mandatory</span>
+                                                {% else %}
+                                                    <span class="badge bg-light text-dark border">Optional</span>
+                                                {% endif %}
+                                            </td>
+                                            <td>
+                                                {{ f.result }}
+                                                {% if f.result.errors %}
+                                                    <div class="text-danger small mt-1">{{ f.result.errors|striptags }}</div>
+                                                {% endif %}
+                                            </td>
+                                            <td>
+                                                {{ f.installed_version }}
+                                                {% if f.installed_version.errors %}
+                                                    <div class="text-danger small mt-1">{{ f.installed_version.errors|striptags }}</div>
+                                                {% endif %}
+                                            </td>
+                                            <td>
+                                                {{ f.remarks }}
+                                                {% if f.remarks.errors %}
+                                                    <div class="text-danger small mt-1">{{ f.remarks.errors|striptags }}</div>
+                                                {% endif %}
+                                            </td>
+                                        </tr>
+                                        {% endwith %}
+                                    {% endfor %}
+                                </tbody>
+                            </table>
+                        </div>
+                    {% endif %}
+
+                    <div class="mb-3">
+                        <label for="{{ header_form.remarks.id_for_label }}" class="form-label small fw-semibold text-navy">
+                            {{ header_form.remarks.label }}
+                        </label>
+                        <textarea
+                            id="{{ header_form.remarks.id_for_label }}"
+                            name="{{ header_form.remarks.html_name }}"
+                            rows="3"
+                            class="form-control form-control-sm"
+                            placeholder="Optional observations about this workstation inspection..."
+                        >{{ header_form.remarks.value|default_if_none:"" }}</textarea>
+                        {% if header_form.remarks.errors %}
+                            <div class="text-danger small mt-1">{{ header_form.remarks.errors|striptags }}</div>
+                        {% endif %}
+                    </div>
+
+                    <div class="alert alert-light border small text-muted mb-3">
+                        <i class="bi bi-lock me-1"></i>
+                        Verification records are immutable snapshots once saved. Policy names, expected versions,
+                        and mandatory flags are enforced strictly on the server.
+                    </div>
+
+                    <div class="d-flex flex-wrap gap-2">
+                        <button type="submit" class="btn btn-success fw-semibold">
+                            <i class="bi bi-check2-circle me-1"></i>Record Verification Snapshot
+                        </button>
+                        <a href="{% url 'workstations:workstation_detail' workstation.pk %}" class="btn btn-outline-secondary">Cancel</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    {% else %}
+        <div class="drlms-card p-4 text-center text-muted small">
+            <i class="bi bi-info-circle me-1"></i>
+            Select the workstation's confirmed operating system above and click <strong>Load Checklist</strong> to begin manual verification.
+        </div>
+    {% endif %}
+{% endif %}
+{% endblock %}

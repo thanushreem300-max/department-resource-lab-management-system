@@ -1,0 +1,112 @@
+{% extends 'base.html' %}
+
+{% block title %}Verification Snapshot | {{ workstation.code }} | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+            <h2 class="h3 fw-bold text-navy mb-0">Verification Snapshot</h2>
+            {% if verification.overall_result == 'COMPLIANT' %}
+                <span class="badge bg-success badge-status">{{ verification.get_overall_result_display }}</span>
+            {% elif verification.overall_result == 'NON_COMPLIANT' %}
+                <span class="badge bg-danger badge-status">{{ verification.get_overall_result_display }}</span>
+            {% else %}
+                <span class="badge bg-secondary badge-status">{{ verification.get_overall_result_display }}</span>
+            {% endif %}
+        </div>
+        <p class="text-muted small mb-0">
+            {{ workstation.code }} &bull; {{ workstation.laboratory.name }} ({{ workstation.laboratory.code }})
+            &bull; Immutable historical inspection record
+        </p>
+    </div>
+    <a href="{% url 'workstations:workstation_detail' workstation.pk %}" class="btn btn-sm btn-outline-secondary">
+        <i class="bi bi-arrow-left me-1"></i>Back to Workstation
+    </a>
+</div>
+
+<div class="drlms-card mb-4">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-clipboard-check me-2 text-cyan-dark"></i>Inspection Summary</h6>
+    </div>
+    <div class="p-4">
+        <dl class="row small mb-0">
+            <dt class="col-sm-3 text-muted mb-2">Workstation</dt>
+            <dd class="col-sm-9 fw-semibold text-navy mb-2">{{ workstation.code }}</dd>
+
+            <dt class="col-sm-3 text-muted mb-2">Laboratory</dt>
+            <dd class="col-sm-9 mb-2">{{ workstation.laboratory.name }} ({{ workstation.laboratory.code }}, Room {{ workstation.laboratory.room_number }})</dd>
+
+            <dt class="col-sm-3 text-muted mb-2">Verified At</dt>
+            <dd class="col-sm-9 mb-2">{{ verification.verified_at|date:"d M Y, H:i" }}</dd>
+
+            <dt class="col-sm-3 text-muted mb-2">Confirmed OS Snapshot</dt>
+            <dd class="col-sm-9 mb-2">{{ verification.get_os_family_snapshot_display }}</dd>
+
+            <dt class="col-sm-3 text-muted mb-2">Historical Overall Result</dt>
+            <dd class="col-sm-9 mb-2">{{ verification.get_overall_result_display }}</dd>
+
+            <dt class="col-sm-3 text-muted mb-2">Verified By</dt>
+            <dd class="col-sm-9 mb-2">{{ verifier_display }}</dd>
+
+            <dt class="col-sm-3 text-muted mb-0">Overall Remarks</dt>
+            <dd class="col-sm-9 text-muted mb-0">{{ verification.remarks|default:"—"|linebreaksbr }}</dd>
+        </dl>
+    </div>
+</div>
+
+<div class="drlms-card">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-list-check me-2 text-cyan-dark"></i>Software Verification Items</h6>
+        <span class="badge bg-light text-dark border">{{ snapshot_items|length }} item{{ snapshot_items|length|pluralize }}</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Software</th>
+                    <th>Level</th>
+                    <th>Expected Version</th>
+                    <th>Observed Version</th>
+                    <th>Result</th>
+                    <th>Remarks</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in snapshot_items %}
+                    <tr>
+                        <td class="fw-semibold text-navy small">{{ item.software_name_snapshot }}</td>
+                        <td>
+                            {% if item.is_mandatory_snapshot %}
+                                <span class="badge drlms-navy-badge">Mandatory</span>
+                            {% else %}
+                                <span class="badge bg-light text-dark border">Optional</span>
+                            {% endif %}
+                        </td>
+                        <td class="small text-muted">{{ item.expected_version_snapshot|default:"Any version" }}</td>
+                        <td class="small">{{ item.installed_version|default:"—" }}</td>
+                        <td>
+                            {% if item.result == 'INSTALLED' %}
+                                <span class="badge bg-success badge-status">{{ item.get_result_display }}</span>
+                            {% elif item.result == 'MISSING' %}
+                                <span class="badge bg-danger badge-status">{{ item.get_result_display }}</span>
+                            {% elif item.result == 'OUTDATED' %}
+                                <span class="badge bg-warning text-dark badge-status">{{ item.get_result_display }}</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status">{{ item.get_result_display }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="small text-muted">{{ item.remarks|default:"—" }}</td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="6" class="text-center text-muted py-4 small">
+                            No software requirements applied when this verification snapshot was recorded.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

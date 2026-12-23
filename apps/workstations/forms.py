@@ -10,7 +10,9 @@ from apps.users.permissions import user_can_manage_laboratory, user_has_role
 from apps.workstations.models import (
     DESKTOP_CATEGORY_SLUG,
     SoftwareRequirement,
+    SoftwareVerificationItem,
     Workstation,
+    WorkstationVerification,
     normalize_software_name,
     normalize_whitespace,
 )
@@ -663,3 +665,102 @@ class SoftwareRequirementReplaceForm(_RequirementPolicyCleanMixin, forms.Form):
                 )
 
         return cleaned_data
+
+
+CONFIRMED_OS_CHOICES = [
+    (Workstation.OSFamily.WINDOWS, 'Windows'),
+    (Workstation.OSFamily.LINUX, 'Linux'),
+    (Workstation.OSFamily.DUAL_BOOT, 'Windows & Linux (Dual Boot)'),
+]
+
+
+class WorkstationVerificationOSForm(forms.Form):
+    """Explicit confirmed OS selector (never permits UNSPECIFIED) for loading the checklist."""
+
+    confirmed_os_family = forms.ChoiceField(
+        choices=[('', 'Select confirmed OS...')] + CONFIRMED_OS_CHOICES,
+        label='Confirmed Operating System',
+        widget=forms.Select(attrs={'class': 'form-select form-select-sm'}),
+    )
+
+    def clean_confirmed_os_family(self):
+        value = self.cleaned_data.get('confirmed_os_family')
+        if value not in WorkstationVerification.VALID_SNAPSHOT_OS_FAMILIES:
+            raise ValidationError(
+                "Please select an explicit confirmed OS (Windows, Linux, or Dual Boot)."
+            )
+        return value
+
+
+class WorkstationVerificationHeaderForm(forms.Form):
+    """Header fields submitted with a server-generated workstation verification checklist."""
+
+    confirmed_os_family = forms.ChoiceField(
+        choices=CONFIRMED_OS_CHOICES,
+        label='Confirmed Operating System',
+        widget=forms.HiddenInput(),
+    )
+    remarks = forms.CharField(
+        required=False,
+        label='Overall Inspection Remarks',
+        widget=forms.Textarea(
+            attrs={
+                'rows': 3,
+                'placeholder': 'Optional observations about this workstation inspection...',
+            }
+        ),
+    )
+
+    def clean_confirmed_os_family(self):
+        value = self.cleaned_data.get('confirmed_os_family')
+        if value not in WorkstationVerification.VALID_SNAPSHOT_OS_FAMILIES:
+            raise ValidationError(
+                "Please select an explicit confirmed OS (Windows, Linux, or Dual Boot)."
+            )
+        return value
+
+    def clean_remarks(self):
+        return (self.cleaned_data.get('remarks') or '').strip()
+
+
+class WorkstationVerificationItemForm(forms.Form):
+    """
+    User-editable result fields for a single server-generated checklist requirement.
+
+    Intentionally excludes software_name, requirement_id, expected_version, and is_mandatory
+    so the browser cannot tamper with authoritative checklist policy values.
+    """
+
+    result = forms.ChoiceField(
+        choices=[('', 'Select result...')] + list(SoftwareVerificationItem.CheckResult.choices),
+        label='Result',
+        widget=forms.Select(attrs={'class': 'form-select form-select-sm'}),
+    )
+    installed_version = forms.CharField(
+        max_length=50,
+        required=False,
+        label='Observed Version',
+        widget=forms.TextInput(
+            attrs={
+                'class': 'form-control form-control-sm',
+                'placeholder': 'e.g. 5.2.0 (optional)',
+            }
+        ),
+    )
+    remarks = forms.CharField(
+        max_length=255,
+        required=False,
+        label='Item Remarks',
+        widget=forms.TextInput(
+            attrs={
+                'class': 'form-control form-control-sm',
+                'placeholder': 'Optional note...',
+            }
+        ),
+    )
+
+    def clean_installed_version(self):
+        return normalize_whitespace(self.cleaned_data.get('installed_version'))
+
+    def clean_remarks(self):
+        return (self.cleaned_data.get('remarks') or '').strip()

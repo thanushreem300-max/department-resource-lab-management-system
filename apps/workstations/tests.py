@@ -2852,7 +2852,7 @@ class WorkstationWebViewsAndFormsTests(TestCase):
             host_probe_resp = self.client.get(list_url, {'q': 'secret-host-721a'})
             self.assertEqual(host_probe_resp.status_code, 200)
             self.assertEqual(list(host_probe_resp.context['workstations']), [])
-            self.assertContains(host_probe_resp, 'colspan="6"')
+            self.assertContains(host_probe_resp, 'colspan="7"')
 
             detail_resp = self.client.get(detail_url)
             self.assertEqual(detail_resp.status_code, 200)
@@ -2893,7 +2893,7 @@ class WorkstationWebViewsAndFormsTests(TestCase):
         no_dept_list = self.client.get(list_url)
         self.assertEqual(no_dept_list.status_code, 200)
         self.assertEqual(no_dept_list.context['total_workstations'], 0)
-        self.assertContains(no_dept_list, 'colspan="6"')
+        self.assertContains(no_dept_list, 'colspan="7"')
         self.assertNotContains(no_dept_list, self.ws_a.code)
         self.assertEqual(self.client.get(detail_url).status_code, 404)
 
@@ -4196,3 +4196,518 @@ class SoftwareRequirementWebViewsAndFormsTests(TestCase):
         self.client.force_login(self.student)
         student_dash = self.client.get(reverse('core:student_dashboard'))
         self.assertNotContains(student_dash, f'href="{req_url}"')
+
+
+class WorkstationVerificationWebViewsAndFormsTests(TestCase):
+    def setUp(self):
+        call_command('seed_aiml_inventory')
+        self.dept_aiml = Department.objects.get(code='AIML')
+        self.lab_a = Laboratory.objects.get(room_number='721A')
+        self.lab_b = Laboratory.objects.get(room_number='721B')
+        self.res_a1 = Resource.objects.get(asset_tag='BIT-AIML-721A-01')
+        self.res_a2 = Resource.objects.get(asset_tag='BIT-AIML-721A-02')
+        self.res_b1 = Resource.objects.get(asset_tag='BIT-AIML-721B-01')
+
+        self.incharge_a = User.objects.create_user(
+            username='verif_incharge_a',
+            email='verif_incharge_a@college.edu',
+            university_id='STF-VER-A',
+            first_name='Meera',
+            last_name='Kulkarni',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.lab_a.in_charge = self.incharge_a
+        self.lab_a.save(update_fields=['in_charge'])
+
+        self.incharge_b = User.objects.create_user(
+            username='verif_incharge_b',
+            email='verif_incharge_b@college.edu',
+            university_id='STF-VER-B',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.lab_b.in_charge = self.incharge_b
+        self.lab_b.save(update_fields=['in_charge'])
+
+        self.admin = User.objects.create_user(
+            username='verif_admin',
+            email='verif_admin@college.edu',
+            university_id='ADM-VER-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.superuser = User.objects.create_superuser(
+            username='verif_super',
+            email='verif_super@college.edu',
+            university_id='SUP-VER-01',
+            password='Password123!',
+        )
+        self.faculty_aiml = User.objects.create_user(
+            username='verif_faculty',
+            email='verif_faculty@college.edu',
+            university_id='FAC-VER-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.faculty_hod = User.objects.create_user(
+            username='verif_hod',
+            email='verif_hod@college.edu',
+            university_id='FAC-VER-HOD',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.dept_aiml.hod = self.faculty_hod
+        self.dept_aiml.save(update_fields=['hod'])
+
+        self.faculty_no_dept = User.objects.create_user(
+            username='verif_nodept',
+            email='verif_nodept@college.edu',
+            university_id='FAC-VER-NONE',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=None,
+            must_change_password=False,
+        )
+        self.student = User.objects.create_user(
+            username='verif_student',
+            email='verif_student@college.edu',
+            university_id='1BI22AI333',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+
+        self.ws_a1 = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-VUI-01',
+            hostname='secret-vui-host-01',
+            ip_address='10.30.40.1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        self.ws_a2 = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a2,
+            code='721A-VUI-02',
+            hostname='secret-vui-host-02',
+            ip_address='10.30.40.2',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        self.ws_a_decomm = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-VUI-DC',
+            status=Workstation.OperationalStatus.DECOMMISSIONED,
+        )
+        self.ws_b1 = Workstation.objects.create(
+            laboratory=self.lab_b,
+            resource=self.res_b1,
+            code='721B-VUI-01',
+            hostname='secret-vui-host-b1',
+            ip_address='10.30.50.1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+
+        self.req_any = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            is_mandatory=True,
+        )
+        self.req_win_opt = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='Tableau',
+            expected_version='2024.2',
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            is_mandatory=False,
+        )
+        self.req_linux_mand = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='GCC Toolchain',
+            applicable_os_family=SoftwareRequirement.ApplicableOS.LINUX,
+            is_mandatory=True,
+        )
+
+    def _build_valid_post_payload(self, get_resp, confirmed_os, item_overrides=None, remarks=''):
+        token = get_resp.context['checklist_token']
+        payload = {
+            'confirmed_os_family': confirmed_os,
+            'checklist_token': token,
+            'remarks': remarks,
+        }
+        overrides = item_overrides or {}
+        for row in get_resp.context['checklist_rows']:
+            req = row['requirement']
+            prefix = f'item_{req.pk}'
+            item_data = overrides.get(
+                req.pk,
+                {
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                    'installed_version': req.expected_version,
+                    'remarks': '',
+                },
+            )
+            payload[f'{prefix}-result'] = item_data['result']
+            payload[f'{prefix}-installed_version'] = item_data.get('installed_version', '')
+            payload[f'{prefix}-remarks'] = item_data.get('remarks', '')
+        return payload
+
+    def test_permissions_faculty_privacy_and_cross_workstation_snapshot_isolation(self):
+        verif_a1 = record_workstation_verification(
+            workstation=self.ws_a1,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': 'Anaconda 3',
+                    'installed_version': '5.2.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                },
+                {
+                    'software_name': 'Tableau',
+                    'result': SoftwareVerificationItem.CheckResult.MISSING,
+                },
+            ],
+            remarks='Checked bench 1',
+        )
+        verif_b1 = record_workstation_verification(
+            workstation=self.ws_b1,
+            actor=self.incharge_b,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+            submitted_items=[],
+        )
+
+        verify_url_a = reverse('workstations:workstation_verify', args=[self.ws_a1.pk])
+        snap_url_a = reverse('workstations:verification_detail', args=[self.ws_a1.pk, verif_a1.pk])
+        verify_url_b = reverse('workstations:workstation_verify', args=[self.ws_b1.pk])
+        snap_url_b = reverse('workstations:verification_detail', args=[self.ws_b1.pk, verif_b1.pk])
+
+        # Anonymous redirects to login
+        for url in (verify_url_a, snap_url_a):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 302)
+            self.assertIn(reverse('users:login'), resp['Location'])
+
+        # Student receives 403
+        self.client.force_login(self.student)
+        self.assertEqual(self.client.get(verify_url_a).status_code, 403)
+        self.assertEqual(self.client.post(verify_url_a, {}).status_code, 403)
+        self.assertEqual(self.client.get(snap_url_a).status_code, 403)
+
+        # Faculty (including HOD): read-only, no Verify button, no hostname/IP/audit/email/USN
+        for fac in (self.faculty_aiml, self.faculty_hod):
+            self.client.force_login(fac)
+            self.assertEqual(self.client.get(verify_url_a).status_code, 403)
+            self.assertEqual(self.client.post(verify_url_a, {}).status_code, 403)
+
+            list_resp = self.client.get(reverse('workstations:workstation_list'))
+            self.assertEqual(list_resp.status_code, 200)
+            self.assertNotContains(list_resp, verify_url_a)
+            self.assertNotContains(list_resp, 'secret-vui-host-01')
+            self.assertNotContains(list_resp, '10.30.40.1')
+
+            detail_resp = self.client.get(
+                reverse('workstations:workstation_detail', args=[self.ws_a1.pk])
+            )
+            self.assertEqual(detail_resp.status_code, 200)
+            self.assertContains(detail_resp, 'Meera Kulkarni')
+            self.assertNotContains(detail_resp, 'Verify Workstation')
+            self.assertNotContains(detail_resp, 'secret-vui-host-01')
+            self.assertNotContains(detail_resp, '10.30.40.1')
+            self.assertNotContains(detail_resp, 'Recent Audit History')
+            self.assertNotContains(detail_resp, self.incharge_a.email)
+            self.assertNotContains(detail_resp, self.incharge_a.university_id)
+
+            snap_resp = self.client.get(snap_url_a)
+            self.assertEqual(snap_resp.status_code, 200)
+            self.assertContains(snap_resp, 'Meera Kulkarni')
+            self.assertContains(snap_resp, 'Anaconda 3')
+            self.assertNotContains(snap_resp, 'secret-vui-host-01')
+            self.assertNotContains(snap_resp, '10.30.40.1')
+            self.assertNotContains(snap_resp, self.incharge_a.email)
+            self.assertNotContains(snap_resp, self.incharge_a.university_id)
+
+        # Faculty without department gets empty list and 404 on detail/snapshot
+        self.client.force_login(self.faculty_no_dept)
+        empty_list = self.client.get(reverse('workstations:workstation_list'))
+        self.assertEqual(empty_list.status_code, 200)
+        self.assertEqual(empty_list.context['total_workstations'], 0)
+        self.assertEqual(self.client.get(snap_url_a).status_code, 404)
+
+        # Lab In-Charge A cannot access lab B verify or snapshot, or pair ws_a1 with verif_b1
+        self.client.force_login(self.incharge_a)
+        self.assertEqual(self.client.get(verify_url_b).status_code, 404)
+        self.assertEqual(self.client.post(verify_url_b, {}).status_code, 404)
+        self.assertEqual(self.client.get(snap_url_b).status_code, 404)
+        self.assertEqual(
+            self.client.get(
+                reverse('workstations:verification_detail', args=[self.ws_a1.pk, verif_b1.pk])
+            ).status_code,
+            404,
+        )
+        # Cross-workstation within same lab also returns 404
+        self.assertEqual(
+            self.client.get(
+                reverse('workstations:verification_detail', args=[self.ws_a2.pk, verif_a1.pk])
+            ).status_code,
+            404,
+        )
+
+        # Admin and superuser can access both labs
+        for mgr in (self.admin, self.superuser):
+            self.client.force_login(mgr)
+            self.assertEqual(self.client.get(verify_url_a).status_code, 200)
+            self.assertEqual(self.client.get(verify_url_b).status_code, 200)
+            self.assertEqual(self.client.get(snap_url_a).status_code, 200)
+            self.assertEqual(self.client.get(snap_url_b).status_code, 200)
+
+    def test_os_selection_checklist_regeneration_submission_and_audit(self):
+        self.client.force_login(self.incharge_a)
+        verify_url = reverse('workstations:workstation_verify', args=[self.ws_a1.pk])
+
+        # Initial GET on UNSPECIFIED OS shows OS selector only (no checklist yet)
+        init_resp = self.client.get(verify_url)
+        self.assertEqual(init_resp.status_code, 200)
+        self.assertIsNone(init_resp.context['selected_os'])
+        self.assertEqual(init_resp.context['checklist_rows'], [])
+
+        # Selecting WINDOWS loads Anaconda 3 + Tableau (excludes GCC Toolchain)
+        win_resp = self.client.get(verify_url, {'os_family': 'WINDOWS'})
+        win_names = {r['requirement'].software_name for r in win_resp.context['checklist_rows']}
+        self.assertEqual(win_names, {'Anaconda 3', 'Tableau'})
+
+        # Changing OS to LINUX regenerates checklist (Anaconda 3 + GCC Toolchain; excludes Tableau)
+        linux_resp = self.client.get(verify_url, {'os_family': 'LINUX'})
+        linux_names = {r['requirement'].software_name for r in linux_resp.context['checklist_rows']}
+        self.assertEqual(linux_names, {'Anaconda 3', 'GCC Toolchain'})
+
+        # Invalid OS query param ignored safely
+        bad_os_resp = self.client.get(verify_url, {'os_family': 'UNSPECIFIED'})
+        self.assertEqual(bad_os_resp.status_code, 200)
+        self.assertIsNone(bad_os_resp.context['selected_os'])
+
+        # Submit valid WINDOWS verification (OS changes UNSPECIFIED -> WINDOWS -> 2 audits)
+        audit_before = AuditLog.objects.count()
+        payload = self._build_valid_post_payload(
+            win_resp,
+            Workstation.OSFamily.WINDOWS,
+            item_overrides={
+                self.req_any.pk: {
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                    'installed_version': '5.2.0',
+                    'remarks': 'Verified OK',
+                },
+                self.req_win_opt.pk: {
+                    'result': SoftwareVerificationItem.CheckResult.NOT_CHECKED,
+                    'installed_version': '',
+                    'remarks': 'Optional',
+                },
+            },
+            remarks='Initial Windows inspection',
+        )
+        post_resp = self.client.post(verify_url, payload)
+        self.assertRedirects(
+            post_resp,
+            reverse('workstations:workstation_detail', args=[self.ws_a1.pk]),
+        )
+        self.ws_a1.refresh_from_db()
+        self.assertEqual(self.ws_a1.os_family, Workstation.OSFamily.WINDOWS)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 2)
+
+        # Detail page displays Compliant, latest verification, safe verifier name, and snapshot link
+        detail_resp = self.client.get(
+            reverse('workstations:workstation_detail', args=[self.ws_a1.pk])
+        )
+        self.assertContains(detail_resp, 'Compliant')
+        self.assertContains(detail_resp, 'Meera Kulkarni')
+        self.assertContains(detail_resp, 'Initial Windows inspection')
+
+        # Re-opening verify defaults to existing confirmed OS (WINDOWS)
+        reopen_resp = self.client.get(verify_url)
+        self.assertEqual(reopen_resp.context['selected_os'], Workstation.OSFamily.WINDOWS)
+
+    def test_tampered_fields_missing_result_and_stale_checklist_rejected(self):
+        self.client.force_login(self.incharge_a)
+        verify_url = reverse('workstations:workstation_verify', args=[self.ws_a1.pk])
+        get_resp = self.client.get(verify_url, {'os_family': 'WINDOWS'})
+        verif_before = WorkstationVerification.objects.count()
+        audit_before = AuditLog.objects.count()
+
+        # Forged UNSPECIFIED OS on POST rejected
+        bad_os_post = self.client.post(
+            verify_url,
+            {'confirmed_os_family': Workstation.OSFamily.UNSPECIFIED},
+        )
+        self.assertEqual(bad_os_post.status_code, 200)
+        self.assertEqual(WorkstationVerification.objects.count(), verif_before)
+
+        # Missing required result field rejected
+        missing_payload = self._build_valid_post_payload(get_resp, Workstation.OSFamily.WINDOWS)
+        missing_payload[f'item_{self.req_any.pk}-result'] = ''
+        missing_resp = self.client.post(verify_url, missing_payload)
+        self.assertEqual(missing_resp.status_code, 200)
+        self.assertEqual(WorkstationVerification.objects.count(), verif_before)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # Tampered policy fields (software_name, expected_version, is_mandatory, requirement_id) ignored
+        tampered_payload = self._build_valid_post_payload(get_resp, Workstation.OSFamily.WINDOWS)
+        tampered_payload['software_name'] = 'Evil Fake App'
+        tampered_payload[f'item_{self.req_any.pk}-software_name'] = 'Tampered Name'
+        tampered_payload[f'item_{self.req_any.pk}-expected_version'] = '0.0.1'
+        tampered_payload[f'item_{self.req_any.pk}-is_mandatory'] = 'false'
+        tampered_payload[f'item_{self.req_any.pk}-requirement_id'] = '00000000-0000-0000-0000-000000000000'
+        tampered_resp = self.client.post(verify_url, tampered_payload)
+        self.assertRedirects(
+            tampered_resp,
+            reverse('workstations:workstation_detail', args=[self.ws_a1.pk]),
+        )
+        created = WorkstationVerification.objects.get(workstation=self.ws_a1)
+        snap_names = set(created.items.values_list('software_name_snapshot', flat=True))
+        self.assertEqual(snap_names, {'Anaconda 3', 'Tableau'})
+        anaconda_item = created.items.get(software_name_snapshot='Anaconda 3')
+        self.assertEqual(anaconda_item.expected_version_snapshot, '5.2.0')
+        self.assertTrue(anaconda_item.is_mandatory_snapshot)
+
+        # Stale policy: modify requirement after GET -> old token rejected and refreshed checklist shown
+        stale_get = self.client.get(verify_url, {'os_family': 'WINDOWS'})
+        stale_payload = self._build_valid_post_payload(stale_get, Workstation.OSFamily.WINDOWS)
+        create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='MongoDB',
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            is_mandatory=True,
+        )
+        verif_before_stale = WorkstationVerification.objects.count()
+        audit_before_stale = AuditLog.objects.count()
+        stale_post = self.client.post(verify_url, stale_payload)
+        self.assertEqual(stale_post.status_code, 200)
+        self.assertContains(stale_post, 'Software requirements changed since this checklist was loaded')
+        self.assertContains(stale_post, 'MongoDB')
+        self.assertEqual(WorkstationVerification.objects.count(), verif_before_stale)
+        self.assertEqual(AuditLog.objects.count(), audit_before_stale)
+
+    def test_decommissioned_blocked_and_empty_checklist_allowed(self):
+        self.client.force_login(self.incharge_a)
+
+        # Decommissioned workstation blocked on GET and forged POST
+        dc_url = reverse('workstations:workstation_verify', args=[self.ws_a_decomm.pk])
+        dc_get = self.client.get(dc_url)
+        self.assertEqual(dc_get.status_code, 200)
+        self.assertContains(dc_get, 'cannot be verified')
+        self.assertNotContains(dc_get, 'Record Verification Snapshot')
+
+        verif_before = WorkstationVerification.objects.count()
+        dc_post = self.client.post(
+            dc_url,
+            {'confirmed_os_family': Workstation.OSFamily.WINDOWS, 'checklist_token': 'any'},
+        )
+        self.assertEqual(dc_post.status_code, 200)
+        self.assertEqual(WorkstationVerification.objects.count(), verif_before)
+
+        # Empty checklist in Lab B (logged in as assigned incharge_b) confirms OS and records NOT_CONFIGURED snapshot
+        self.client.force_login(self.incharge_b)
+        b_url = reverse('workstations:workstation_verify', args=[self.ws_b1.pk])
+        b_get = self.client.get(b_url, {'os_family': 'LINUX'})
+        self.assertTrue(b_get.context['checklist_empty'])
+        self.assertContains(b_get, 'Requirements Not Configured')
+        b_payload = self._build_valid_post_payload(
+            b_get,
+            Workstation.OSFamily.LINUX,
+            remarks='No policies configured yet',
+        )
+        b_post = self.client.post(b_url, b_payload)
+        self.assertRedirects(
+            b_post,
+            reverse('workstations:workstation_detail', args=[self.ws_b1.pk]),
+        )
+        self.ws_b1.refresh_from_db()
+        self.assertEqual(self.ws_b1.os_family, Workstation.OSFamily.LINUX)
+        verif = WorkstationVerification.objects.get(workstation=self.ws_b1)
+        self.assertEqual(verif.overall_result, WorkstationVerification.HistoricalResult.NOT_CONFIGURED)
+
+    def test_list_compliance_summary_filtering_and_query_efficiency(self):
+        # Set ws_a1 -> COMPLIANT, ws_a2 -> NON_COMPLIANT, ws_b1 -> NOT_CONFIGURED, ws_a_decomm -> excluded
+        record_workstation_verification(
+            workstation=self.ws_a1,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': 'Anaconda 3',
+                    'installed_version': '5.2.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                },
+                {'software_name': 'Tableau', 'result': SoftwareVerificationItem.CheckResult.MISSING},
+            ],
+        )
+        record_workstation_verification(
+            workstation=self.ws_a2,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+            submitted_items=[
+                {'software_name': 'Anaconda 3', 'result': SoftwareVerificationItem.CheckResult.MISSING},
+                {'software_name': 'GCC Toolchain', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+            ],
+        )
+
+        self.client.force_login(self.admin)
+        list_url = reverse('workstations:workstation_list')
+        resp = self.client.get(list_url)
+        self.assertEqual(resp.status_code, 200)
+        summary = resp.context['compliance_summary']
+        self.assertEqual(summary['total_active_workstations'], 3)
+        self.assertEqual(summary['decommissioned_excluded_count'], 1)
+        self.assertEqual(summary['compliance_counts']['COMPLIANT'], 1)
+        self.assertEqual(summary['compliance_counts']['NON_COMPLIANT'], 1)
+        self.assertEqual(summary['compliance_counts']['NOT_CONFIGURED'], 1)
+
+        # ?compliance= filter works and excludes decommissioned
+        comp_resp = self.client.get(list_url, {'compliance': 'COMPLIANT'})
+        self.assertEqual([w.pk for w in comp_resp.context['workstations']], [self.ws_a1.pk])
+
+        non_comp_resp = self.client.get(list_url, {'compliance': 'NON_COMPLIANT'})
+        self.assertEqual([w.pk for w in non_comp_resp.context['workstations']], [self.ws_a2.pk])
+
+        # Unsatisfied mandatory name shown on NON_COMPLIANT detail page
+        nc_detail = self.client.get(
+            reverse('workstations:workstation_detail', args=[self.ws_a2.pk])
+        )
+        self.assertContains(nc_detail, 'Non-compliant')
+        self.assertContains(nc_detail, 'Anaconda 3')
+
+        # Query count stays constant when additional verified/unverified workstations are added
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as ctx_small:
+            self.client.get(list_url)
+
+        for idx in range(3, 7):
+            Workstation.objects.create(
+                laboratory=self.lab_a,
+                resource=self.res_a1,
+                code=f'721A-QRY-0{idx}',
+                status=Workstation.OperationalStatus.OPERATIONAL,
+            )
+
+        with CaptureQueriesContext(connection) as ctx_larger:
+            self.client.get(list_url)
+
+        self.assertEqual(len(ctx_larger), len(ctx_small))

@@ -1,10 +1,13 @@
+import hashlib
+import hmac
+import json
 import uuid
 
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
-from django.shortcuts import redirect
+from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
 from django.views.generic import CreateView, DetailView, FormView, ListView, UpdateView
 
@@ -23,16 +26,31 @@ from apps.workstations.forms import (
     WorkstationRegistrationForm,
     WorkstationStatusForm,
     WorkstationUpdateForm,
+    WorkstationVerificationHeaderForm,
+    WorkstationVerificationItemForm,
+    WorkstationVerificationOSForm,
     _permitted_desktop_resources_for_actor,
     _permitted_laboratories_for_actor,
 )
-from apps.workstations.models import DESKTOP_CATEGORY_SLUG, SoftwareRequirement, Workstation
+from apps.workstations.models import (
+    DESKTOP_CATEGORY_SLUG,
+    SoftwareRequirement,
+    Workstation,
+    WorkstationVerification,
+)
 from apps.workstations.services import (
+    ComplianceReason,
+    ComplianceState,
+    compute_workstation_compliance,
+    compute_workstations_compliance_map,
     create_software_requirement,
+    generate_verification_checklist,
     get_verifier_display_name,
     reactivate_software_requirement,
+    record_workstation_verification,
     replace_software_requirement,
     retire_software_requirement,
+    summarize_workstation_compliance,
     update_software_requirement_notes,
 )
 
@@ -300,33 +318,56 @@ class WorkstationListView(RoleRequiredMixin, ListView):
         context = super().get_context_data(**kwargs)
         user = self.request.user
         base_qs = getattr(self, 'base_scoped_queryset', _readable_workstations_for_user(user))
+        compliance_filter = (self.request.GET.get('compliance') or '').strip()
 
-        summary_counts = base_qs.aggregate(
-            total_workstations=Count('id'),
-            operational_count=Count(
-                'id',
-                filter=Q(status=Workstation.OperationalStatus.OPERATIONAL),
-            ),
-            maintenance_count=Count(
-                'id',
-                filter=Q(
-                    status__in=[
-                        Workstation.OperationalStatus.UNDER_MAINTENANCE,
-                        Workstation.OperationalStatus.OUT_OF_SERVICE,
-                    ]
-                ),
-            ),
-            unknown_count=Count(
-                'id',
-                filter=Q(status=Workstation.OperationalStatus.UNKNOWN),
-            ),
-            decommissioned_count=Count(
-                'id',
-                filter=Q(status=Workstation.OperationalStatus.DECOMMISSIONED),
-            ),
+        base_ws_list = list(base_qs)
+        active_base_ws = [
+            ws for ws in base_ws_list if ws.status != Workstation.OperationalStatus.DECOMMISSIONED
+        ]
+        compliance_map = compute_workstations_compliance_map(active_base_ws)
+        compliance_summary = summarize_workstation_compliance(
+            base_ws_list,
+            compliance_map=compliance_map,
         )
+        status_counts = compliance_summary['status_counts']
+
+        filtered_ws_list = list(context['workstations'])
+        if compliance_filter in ComplianceState.values:
+            filtered_ws_list = [
+                ws
+                for ws in filtered_ws_list
+                if ws.status != Workstation.OperationalStatus.DECOMMISSIONED
+                and ws.pk in compliance_map
+                and compliance_map[ws.pk].state == compliance_filter
+            ]
+
+        workstation_rows = [
+            {
+                'workstation': ws,
+                'compliance': (
+                    None
+                    if ws.status == Workstation.OperationalStatus.DECOMMISSIONED
+                    else compliance_map.get(ws.pk)
+                ),
+                'compliance_label': (
+                    None
+                    if ws.status == Workstation.OperationalStatus.DECOMMISSIONED
+                    or ws.pk not in compliance_map
+                    else ComplianceState(compliance_map[ws.pk].state).label
+                ),
+            }
+            for ws in filtered_ws_list
+        ]
 
         context.update({
+            'workstations': filtered_ws_list,
+            'workstation_rows': workstation_rows,
+            'compliance_summary': compliance_summary,
+            'compliance_counts': compliance_summary['compliance_counts'],
+            'compliance_choices': ComplianceState.choices,
+            'selected_compliance': (
+                compliance_filter if compliance_filter in ComplianceState.values else ''
+            ),
             'laboratories': _readable_laboratories_for_user(user),
             'resources': _readable_desktop_resources_for_user(user),
             'status_choices': Workstation.OperationalStatus.choices,
@@ -337,7 +378,14 @@ class WorkstationListView(RoleRequiredMixin, ListView):
             'selected_os_family': (self.request.GET.get('os_family') or '').strip(),
             'search_query': (self.request.GET.get('q') or '').strip(),
             'can_manage_workstations': user_has_role(user, WORKSTATION_MANAGER_ROLES),
-            **summary_counts,
+            'total_workstations': compliance_summary['total_input_count'],
+            'operational_count': status_counts[Workstation.OperationalStatus.OPERATIONAL],
+            'maintenance_count': (
+                status_counts[Workstation.OperationalStatus.UNDER_MAINTENANCE]
+                + status_counts[Workstation.OperationalStatus.OUT_OF_SERVICE]
+            ),
+            'unknown_count': status_counts[Workstation.OperationalStatus.UNKNOWN],
+            'decommissioned_count': status_counts[Workstation.OperationalStatus.DECOMMISSIONED],
         })
         return context
 
@@ -469,6 +517,31 @@ class WorkstationDetailView(RoleRequiredMixin, DetailView):
             else AuditLog.objects.none()
         )
 
+        compliance_result = compute_workstation_compliance(workstation)
+        raw_verifications = (
+            WorkstationVerification.objects.filter(workstation=workstation)
+            .select_related('verified_by')
+            .order_by('-verified_at', '-created_at', '-pk')[:10]
+        )
+        verifier_map = {}
+        recent_verifications = []
+        for verif in raw_verifications:
+            display_name = get_verifier_display_name(verif.verified_by)
+            verifier_map[verif.pk] = display_name
+            recent_verifications.append({
+                'verification': verif,
+                'verifier_display': display_name,
+            })
+
+        latest_verif = compliance_result.latest_verification
+        latest_verifier_display = None
+        if latest_verif is not None:
+            latest_verifier_display = verifier_map.get(latest_verif.pk)
+            if latest_verifier_display is None:
+                latest_verifier_display = get_verifier_display_name(latest_verif.verified_by)
+
+        is_decommissioned = workstation.status == Workstation.OperationalStatus.DECOMMISSIONED
+
         context.update({
             'active_resource_workstations_count': active_resource_ws_count,
             'remaining_resource_capacity': max(
@@ -476,6 +549,13 @@ class WorkstationDetailView(RoleRequiredMixin, DetailView):
                 0,
             ),
             'can_manage_workstation': can_manage,
+            'can_verify_workstation': can_manage and not is_decommissioned,
+            'is_decommissioned': is_decommissioned,
+            'compliance_result': compliance_result,
+            'compliance_state_label': ComplianceState(compliance_result.state).label,
+            'compliance_reason_label': ComplianceReason(compliance_result.reason_code).label,
+            'latest_verifier_display': latest_verifier_display,
+            'recent_verifications': recent_verifications,
             'recent_audit_logs': recent_audit_logs,
         })
         return context
@@ -1104,3 +1184,306 @@ class SoftwareRequirementReplaceView(_RequirementManageMixin, DetailView):
             f"Software requirement '{self.object.software_name}' retired and replaced with '{result.software_name}'.",
         )
         return redirect('workstations:requirement_detail', pk=result.pk)
+
+
+def _build_checklist_token(confirmed_os: str, checklist: list[SoftwareRequirement]) -> str:
+    """Compute a deterministic digest of the authoritative server checklist for stale-policy checks."""
+    payload = {
+        'os': confirmed_os,
+        'items': [
+            [str(req.pk), req.software_name, req.expected_version, req.is_mandatory]
+            for req in checklist
+        ],
+    }
+    encoded = json.dumps(payload, separators=(',', ':'), sort_keys=False).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class WorkstationVerifyView(_WorkstationManageMixin, DetailView):
+    """Manual workstation verification using an authoritative server-generated checklist."""
+
+    template_name = 'workstations/workstation_verify_form.html'
+
+    def _resolve_selected_os(self, workstation: Workstation):
+        raw_os = (self.request.GET.get('os_family') or '').strip()
+        if raw_os in WorkstationVerification.VALID_SNAPSHOT_OS_FAMILIES:
+            return raw_os
+        if workstation.os_family in WorkstationVerification.VALID_SNAPSHOT_OS_FAMILIES:
+            return workstation.os_family
+        return None
+
+    def _build_verification_context(
+        self,
+        *,
+        workstation: Workstation,
+        selected_os: str | None,
+        os_form=None,
+        header_form=None,
+        checklist=None,
+        checklist_rows=None,
+        checklist_token: str = '',
+        stale_warning: str = '',
+    ):
+        is_decommissioned = workstation.status == Workstation.OperationalStatus.DECOMMISSIONED
+        context = {
+            'workstation': workstation,
+            'is_decommissioned': is_decommissioned,
+            'selected_os': selected_os,
+            'selected_os_label': (
+                Workstation.OSFamily(selected_os).label if selected_os else ''
+            ),
+            'os_form': os_form or WorkstationVerificationOSForm(
+                initial={'confirmed_os_family': selected_os or ''}
+            ),
+            'header_form': header_form,
+            'checklist_rows': checklist_rows if checklist_rows is not None else [],
+            'checklist_token': checklist_token,
+            'stale_warning': stale_warning,
+            'checklist_empty': bool(selected_os and checklist is not None and len(checklist) == 0),
+        }
+        return context
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        if 'is_decommissioned' in context:
+            return context
+
+        workstation = self.object
+        is_decommissioned = workstation.status == Workstation.OperationalStatus.DECOMMISSIONED
+        if is_decommissioned:
+            context.update(self._build_verification_context(
+                workstation=workstation,
+                selected_os=None,
+            ))
+            return context
+
+        selected_os = self._resolve_selected_os(workstation)
+        if selected_os is None:
+            context.update(self._build_verification_context(
+                workstation=workstation,
+                selected_os=None,
+            ))
+            return context
+
+        checklist = generate_verification_checklist(
+            workstation,
+            confirmed_os_family=selected_os,
+        )
+        checklist_rows = [
+            {
+                'requirement': req,
+                'form': WorkstationVerificationItemForm(prefix=f'item_{req.pk}'),
+            }
+            for req in checklist
+        ]
+        context.update(self._build_verification_context(
+            workstation=workstation,
+            selected_os=selected_os,
+            header_form=WorkstationVerificationHeaderForm(
+                initial={'confirmed_os_family': selected_os}
+            ),
+            checklist=checklist,
+            checklist_rows=checklist_rows,
+            checklist_token=_build_checklist_token(selected_os, checklist),
+        ))
+        return context
+
+    def post(self, request, *args, **kwargs):
+        self.object = self.get_object()
+        workstation = self.object
+
+        if workstation.status == Workstation.OperationalStatus.DECOMMISSIONED:
+            messages.error(
+                request,
+                "Decommissioned workstations cannot be verified.",
+            )
+            return self.render_to_response(self._build_verification_context(
+                workstation=workstation,
+                selected_os=None,
+            ))
+
+        header_form = WorkstationVerificationHeaderForm(request.POST)
+        if not header_form.is_valid():
+            os_form = WorkstationVerificationOSForm(request.POST)
+            os_form.is_valid()
+            return self.render_to_response(self._build_verification_context(
+                workstation=workstation,
+                selected_os=None,
+                os_form=os_form,
+            ))
+
+        confirmed_os = header_form.cleaned_data['confirmed_os_family']
+        checklist = generate_verification_checklist(
+            workstation,
+            confirmed_os_family=confirmed_os,
+        )
+        expected_token = _build_checklist_token(confirmed_os, checklist)
+        submitted_token = (request.POST.get('checklist_token') or '').strip()
+
+        if not submitted_token or not hmac.compare_digest(submitted_token, expected_token):
+            warning_msg = (
+                "Software requirements changed since this checklist was loaded. "
+                "Please review the refreshed checklist and submit again."
+            )
+            messages.warning(request, warning_msg)
+            fresh_rows = [
+                {
+                    'requirement': req,
+                    'form': WorkstationVerificationItemForm(prefix=f'item_{req.pk}'),
+                }
+                for req in checklist
+            ]
+            fresh_header = WorkstationVerificationHeaderForm(
+                initial={
+                    'confirmed_os_family': confirmed_os,
+                    'remarks': header_form.cleaned_data['remarks'],
+                }
+            )
+            return self.render_to_response(self._build_verification_context(
+                workstation=workstation,
+                selected_os=confirmed_os,
+                header_form=fresh_header,
+                checklist=checklist,
+                checklist_rows=fresh_rows,
+                checklist_token=expected_token,
+                stale_warning=warning_msg,
+            ))
+
+        checklist_rows = []
+        all_items_valid = True
+        validated_pairs = []
+        for req in checklist:
+            item_form = WorkstationVerificationItemForm(request.POST, prefix=f'item_{req.pk}')
+            if item_form.is_valid():
+                validated_pairs.append((req, item_form))
+            else:
+                all_items_valid = False
+            checklist_rows.append({'requirement': req, 'form': item_form})
+
+        if not all_items_valid:
+            return self.render_to_response(self._build_verification_context(
+                workstation=workstation,
+                selected_os=confirmed_os,
+                header_form=header_form,
+                checklist=checklist,
+                checklist_rows=checklist_rows,
+                checklist_token=expected_token,
+            ))
+
+        # Build submitted_items strictly from the authoritative server-generated checklist.
+        submitted_items = [
+            {
+                'software_name': req.software_name,
+                'installed_version': item_form.cleaned_data['installed_version'],
+                'result': item_form.cleaned_data['result'],
+                'remarks': item_form.cleaned_data['remarks'],
+            }
+            for req, item_form in validated_pairs
+        ]
+
+        try:
+            verification = record_workstation_verification(
+                workstation=workstation,
+                actor=request.user,
+                confirmed_os_family=confirmed_os,
+                submitted_items=submitted_items,
+                remarks=header_form.cleaned_data['remarks'],
+                request=request,
+            )
+        except ValidationError as exc:
+            error_dict = exc.error_dict if hasattr(exc, 'error_dict') else {}
+            if 'items' in error_dict:
+                refreshed_checklist = generate_verification_checklist(
+                    workstation,
+                    confirmed_os_family=confirmed_os,
+                )
+                refreshed_rows = [
+                    {
+                        'requirement': req,
+                        'form': WorkstationVerificationItemForm(prefix=f'item_{req.pk}'),
+                    }
+                    for req in refreshed_checklist
+                ]
+                warning_msg = (
+                    "Software requirements changed during submission. "
+                    "Please review the refreshed checklist and submit again."
+                )
+                messages.warning(request, warning_msg)
+                return self.render_to_response(self._build_verification_context(
+                    workstation=workstation,
+                    selected_os=confirmed_os,
+                    header_form=WorkstationVerificationHeaderForm(
+                        initial={
+                            'confirmed_os_family': confirmed_os,
+                            'remarks': header_form.cleaned_data['remarks'],
+                        }
+                    ),
+                    checklist=refreshed_checklist,
+                    checklist_rows=refreshed_rows,
+                    checklist_token=_build_checklist_token(confirmed_os, refreshed_checklist),
+                    stale_warning=warning_msg,
+                ))
+
+            _attach_validation_error(header_form, exc)
+            return self.render_to_response(self._build_verification_context(
+                workstation=workstation,
+                selected_os=confirmed_os,
+                header_form=header_form,
+                checklist=checklist,
+                checklist_rows=checklist_rows,
+                checklist_token=expected_token,
+            ))
+
+        messages.success(
+            request,
+            f"Verification recorded for {workstation.code}: {verification.get_overall_result_display()}.",
+        )
+        return redirect('workstations:workstation_detail', pk=workstation.pk)
+
+
+class WorkstationVerificationDetailView(RoleRequiredMixin, DetailView):
+    """Read-only detail view for an immutable historical WorkstationVerification snapshot."""
+
+    allowed_roles = WORKSTATION_READ_ROLES
+    model = WorkstationVerification
+    template_name = 'workstations/verification_detail.html'
+    context_object_name = 'verification'
+
+    def get_object(self, queryset=None):
+        workstation = get_object_or_404(
+            _readable_workstations_for_user(self.request.user),
+            pk=self.kwargs['pk'],
+        )
+        user = self.request.user
+        if not _is_admin_user(user):
+            if user.role == User.Role.LAB_INCHARGE:
+                if not user_can_manage_laboratory(user, workstation.laboratory):
+                    raise PermissionDenied(
+                        "You are not authorized to view verifications in this laboratory."
+                    )
+            elif user.role == User.Role.FACULTY:
+                if user.department_id is None or workstation.laboratory.department_id != user.department_id:
+                    raise PermissionDenied(
+                        "You are not authorized to view verifications outside your department."
+                    )
+            else:
+                raise PermissionDenied("You do not have permission to view this verification.")
+
+        verification = get_object_or_404(
+            WorkstationVerification.objects.select_related('verified_by', 'workstation'),
+            pk=self.kwargs['verif_pk'],
+            workstation=workstation,
+        )
+        self.workstation = workstation
+        return verification
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        verification = self.object
+        workstation = getattr(self, 'workstation', verification.workstation)
+        context.update({
+            'workstation': workstation,
+            'verifier_display': get_verifier_display_name(verification.verified_by),
+            'snapshot_items': verification.items.all(),
+        })
+        return context

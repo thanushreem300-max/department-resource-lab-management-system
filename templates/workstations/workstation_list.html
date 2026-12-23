@@ -77,14 +77,64 @@
     </div>
 </div>
 
+<!-- Active Compliance Summary (excludes decommissioned) -->
+<div class="drlms-card p-3 mb-4">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+        <span class="small fw-bold text-navy text-uppercase">
+            <i class="bi bi-shield-check me-1 text-cyan-dark"></i>Active Software Compliance Summary
+        </span>
+        <span class="small text-muted">
+            {{ compliance_summary.decommissioned_excluded_count }} decommissioned excluded from active totals
+        </span>
+    </div>
+    <div class="row g-2 text-center">
+        <div class="col-6 col-sm-4 col-lg-2">
+            <div class="border rounded-2 py-2 px-2 drlms-surface-muted">
+                <div class="h5 fw-bold text-navy mb-0">{{ compliance_summary.total_active_workstations }}</div>
+                <div class="small text-muted">Active</div>
+            </div>
+        </div>
+        <div class="col-6 col-sm-4 col-lg-2">
+            <div class="border rounded-2 py-2 px-2 bg-white">
+                <div class="h5 fw-bold text-success mb-0">{{ compliance_counts.COMPLIANT }}</div>
+                <div class="small text-muted">Compliant</div>
+            </div>
+        </div>
+        <div class="col-6 col-sm-4 col-lg-2">
+            <div class="border rounded-2 py-2 px-2 bg-white">
+                <div class="h5 fw-bold text-danger mb-0">{{ compliance_counts.NON_COMPLIANT }}</div>
+                <div class="small text-muted">Non-compliant</div>
+            </div>
+        </div>
+        <div class="col-6 col-sm-4 col-lg-2">
+            <div class="border rounded-2 py-2 px-2 bg-white">
+                <div class="h5 fw-bold text-warning mb-0">{{ compliance_counts.NOT_YET_VERIFIED }}</div>
+                <div class="small text-muted">Not Yet Verified</div>
+            </div>
+        </div>
+        <div class="col-6 col-sm-4 col-lg-2">
+            <div class="border rounded-2 py-2 px-2 bg-white">
+                <div class="h5 fw-bold text-secondary mb-0">{{ compliance_counts.NOT_CONFIGURED }}</div>
+                <div class="small text-muted">Not Configured</div>
+            </div>
+        </div>
+        <div class="col-6 col-sm-4 col-lg-2">
+            <div class="border rounded-2 py-2 px-2 bg-white">
+                <div class="h5 fw-bold text-dark mb-0">{{ compliance_summary.verified_active_count }}</div>
+                <div class="small text-muted">Verified Active</div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- Search & Filters -->
 <div class="drlms-card p-3 mb-4">
     <form method="get" class="row g-2 align-items-end">
-        <div class="col-md-3">
+        <div class="col-md-3 col-lg-2">
             <label for="id_q" class="form-label small fw-semibold text-muted">Search</label>
             <input id="id_q" type="text" name="q" value="{{ search_query }}" class="form-control form-control-sm" placeholder="{% if can_manage_workstations %}Code, hostname, seat, tag, or lab...{% else %}Code, seat, tag, or lab...{% endif %}">
         </div>
-        <div class="col-md-2">
+        <div class="col-md-3 col-lg-2">
             <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
             <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
                 <option value="">All Laboratories</option>
@@ -95,7 +145,7 @@
                 {% endfor %}
             </select>
         </div>
-        <div class="col-md-3">
+        <div class="col-md-3 col-lg-2">
             <label for="id_resource" class="form-label small fw-semibold text-muted">Desktop Resource</label>
             <select id="id_resource" name="resource" class="form-select form-select-sm">
                 <option value="">All Desktop Resources</option>
@@ -106,7 +156,7 @@
                 {% endfor %}
             </select>
         </div>
-        <div class="col-md-2">
+        <div class="col-md-3 col-lg-2">
             <label for="id_status" class="form-label small fw-semibold text-muted">Status</label>
             <select id="id_status" name="status" class="form-select form-select-sm">
                 <option value="">All Statuses</option>
@@ -115,12 +165,21 @@
                 {% endfor %}
             </select>
         </div>
-        <div class="col-md-2">
+        <div class="col-md-6 col-lg-2">
             <label for="id_os_family" class="form-label small fw-semibold text-muted">OS Family</label>
             <select id="id_os_family" name="os_family" class="form-select form-select-sm">
                 <option value="">All OS Families</option>
                 {% for value, label in os_choices %}
                     <option value="{{ value }}" {% if selected_os_family == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-6 col-lg-2">
+            <label for="id_compliance" class="form-label small fw-semibold text-muted">Compliance</label>
+            <select id="id_compliance" name="compliance" class="form-select form-select-sm">
+                <option value="">All Compliance States</option>
+                {% for value, label in compliance_choices %}
+                    <option value="{{ value }}" {% if selected_compliance == value %}selected{% endif %}>{{ label }}</option>
                 {% endfor %}
             </select>
         </div>
@@ -153,11 +212,13 @@
                     {% endif %}
                     <th>OS Family</th>
                     <th>Status</th>
+                    <th>Compliance</th>
                     <th class="text-end">Actions</th>
                 </tr>
             </thead>
             <tbody>
-                {% for ws in workstations %}
+                {% for row in workstation_rows %}
+                    {% with ws=row.workstation comp=row.compliance %}
                     <tr>
                         <td>
                             <a href="{% url 'workstations:workstation_detail' ws.pk %}" class="fw-semibold text-navy text-decoration-none">
@@ -200,11 +261,29 @@
                                 <span class="badge bg-secondary badge-status">{{ ws.get_status_display }}</span>
                             {% endif %}
                         </td>
+                        <td>
+                            {% if ws.status == 'DECOMMISSIONED' %}
+                                <span class="small text-muted">Excluded</span>
+                            {% elif comp.state == 'COMPLIANT' %}
+                                <span class="badge bg-success badge-status">{{ row.compliance_label }}</span>
+                            {% elif comp.state == 'NON_COMPLIANT' %}
+                                <span class="badge bg-danger badge-status">{{ row.compliance_label }}</span>
+                            {% elif comp.state == 'NOT_YET_VERIFIED' %}
+                                <span class="badge bg-warning text-dark badge-status">{{ row.compliance_label }}</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status">{{ row.compliance_label|default:"Not Configured" }}</span>
+                            {% endif %}
+                        </td>
                         <td class="text-end text-nowrap">
                             <a href="{% url 'workstations:workstation_detail' ws.pk %}" class="btn btn-sm btn-outline-secondary">
                                 View
                             </a>
                             {% if can_manage_workstations %}
+                                {% if ws.status != 'DECOMMISSIONED' %}
+                                    <a href="{% url 'workstations:workstation_verify' ws.pk %}" class="btn btn-sm btn-outline-success">
+                                        Verify
+                                    </a>
+                                {% endif %}
                                 <a href="{% url 'workstations:workstation_edit' ws.pk %}" class="btn btn-sm btn-outline-dark">
                                     Edit
                                 </a>
@@ -214,9 +293,10 @@
                             {% endif %}
                         </td>
                     </tr>
+                    {% endwith %}
                 {% empty %}
                     <tr>
-                        <td colspan="{% if can_manage_workstations %}7{% else %}6{% endif %}" class="text-center text-muted py-4 small">
+                        <td colspan="{% if can_manage_workstations %}8{% else %}7{% endif %}" class="text-center text-muted py-4 small">
                             <i class="bi bi-info-circle me-1"></i>No workstations found matching your scope and filters.
                         </td>
                     </tr>
