@@ -1,6 +1,7 @@
 import json
 import re
 import threading
+from unittest.mock import patch
 
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -9,6 +10,7 @@ from django.db import IntegrityError, connections, transaction
 from django.db.models import ProtectedError
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from apps.core.models import AuditLog
 from apps.departments.models import Department, Laboratory
@@ -28,11 +30,19 @@ from apps.workstations.services import (
     ComplianceReason,
     ComplianceState,
     compute_workstation_compliance,
+    compute_workstations_compliance_map,
     confirm_workstation_os,
+    create_software_requirement,
     evaluate_historical_compliance,
     generate_verification_checklist,
+    get_verifier_display_name,
     is_requirement_applicable,
+    reactivate_software_requirement,
     record_workstation_verification,
+    replace_software_requirement,
+    retire_software_requirement,
+    summarize_workstation_compliance,
+    update_software_requirement_notes,
 )
 
 
@@ -1589,6 +1599,809 @@ class WorkstationServicesAndComplianceTests(TestCase):
         req_opt.save()
         v2.refresh_from_db()
         self.assertFalse(v2.items.get(software_name_snapshot='Tableau').is_mandatory_snapshot)
+
+    def test_verification_audit_logged_once_with_and_without_os_change_and_privacy(self):
+        SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            is_mandatory=True,
+        )
+        # Ensure sensitive workstation fields exist on record but never leak to Step 2B audit payloads
+        self.ws_a.hostname = 'secret-host-721a'
+        self.ws_a.ip_address = '10.10.21.55'
+        self.ws_a.save(update_fields=['hostname', 'ip_address'])
+
+        audit_before = AuditLog.objects.count()
+
+        # First verification changes OS (UNSPECIFIED -> WINDOWS): 1 OS audit + 1 verification audit = 2
+        v1 = record_workstation_verification(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': 'Anaconda 3',
+                    'installed_version': '5.2.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                }
+            ],
+        )
+        self.assertEqual(AuditLog.objects.count(), audit_before + 2)
+        new_entries = list(AuditLog.objects.order_by('-timestamp')[:2])
+        verif_entries = [
+            e for e in new_entries if e.changes.get('event') == 'workstation_verification_recorded'
+        ]
+        os_entries = [e for e in new_entries if e.target_model == 'Workstation']
+        self.assertEqual(len(verif_entries), 1)
+        self.assertEqual(len(os_entries), 1)
+        verif_audit = verif_entries[0]
+        self.assertEqual(verif_audit.action, AuditLog.AuditAction.CREATE)
+        self.assertEqual(verif_audit.target_model, 'WorkstationVerification')
+        self.assertEqual(verif_audit.target_object_id, str(v1.pk))
+        self.assertEqual(verif_audit.changes['laboratory'], self.lab_a.code)
+        self.assertEqual(verif_audit.changes['workstation_code'], self.ws_a.code)
+        self.assertEqual(verif_audit.changes['confirmed_os'], Workstation.OSFamily.WINDOWS)
+        self.assertEqual(verif_audit.changes['overall_result'], WorkstationVerification.HistoricalResult.COMPLIANT)
+        self.assertEqual(verif_audit.changes['item_count'], 1)
+        serialized_verif = json.dumps(verif_audit.changes)
+        self.assertNotIn('hostname', serialized_verif)
+        self.assertNotIn('ip_address', serialized_verif)
+        self.assertNotIn('secret-host-721a', serialized_verif)
+        self.assertNotIn('10.10.21.55', serialized_verif)
+        self.assertNotIn('license', serialized_verif.lower())
+
+        # Second verification keeps same OS (WINDOWS -> WINDOWS): exactly 1 verification audit, 0 OS audits
+        audit_before_second = AuditLog.objects.count()
+        v2 = record_workstation_verification(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': 'Anaconda 3',
+                    'installed_version': '5.2.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                }
+            ],
+        )
+        self.assertEqual(AuditLog.objects.count(), audit_before_second + 1)
+        latest_audit = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(latest_audit.target_object_id, str(v2.pk))
+        self.assertEqual(latest_audit.changes.get('event'), 'workstation_verification_recorded')
+
+        # Failed verification leaves zero new audit records
+        audit_before_fail = AuditLog.objects.count()
+        with self.assertRaises(ValidationError):
+            record_workstation_verification(
+                workstation=self.ws_a,
+                actor=self.incharge_a,
+                confirmed_os_family=Workstation.OSFamily.LINUX,
+                submitted_items=[],
+            )
+        self.assertEqual(AuditLog.objects.count(), audit_before_fail)
+        self.ws_a.refresh_from_db()
+        self.assertEqual(self.ws_a.os_family, Workstation.OSFamily.WINDOWS)
+
+    def test_requirement_lifecycle_authorization_and_cross_lab_rejection(self):
+        req_a = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+        )
+        req_retired = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            software_name='Legacy Tool',
+            is_active=False,
+        )
+        inactive_admin = User.objects.create_user(
+            username='req_inactive_admin',
+            email='req_inactive_admin@college.edu',
+            university_id='ADM-REQ-INACT',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            is_active=False,
+            must_change_password=False,
+        )
+        audit_before = AuditLog.objects.count()
+        req_count_before = SoftwareRequirement.objects.count()
+
+        for bad_actor in (
+            None,
+            AnonymousUser(),
+            inactive_admin,
+            self.student,
+            self.faculty,
+            self.incharge_b,
+        ):
+            with self.assertRaises(PermissionDenied):
+                create_software_requirement(
+                    laboratory=self.lab_a,
+                    actor=bad_actor,
+                    software_name='Unauthorized App',
+                )
+            with self.assertRaises(PermissionDenied):
+                update_software_requirement_notes(
+                    requirement=req_a,
+                    actor=bad_actor,
+                    notes='Tampered notes',
+                )
+            with self.assertRaises(PermissionDenied):
+                retire_software_requirement(
+                    requirement=req_a,
+                    actor=bad_actor,
+                )
+            with self.assertRaises(PermissionDenied):
+                reactivate_software_requirement(
+                    requirement=req_retired,
+                    actor=bad_actor,
+                )
+            with self.assertRaises(PermissionDenied):
+                replace_software_requirement(
+                    requirement=req_a,
+                    actor=bad_actor,
+                    expected_version='2024.10',
+                )
+
+        # Zero DB mutations and zero audit entries from rejected calls
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+        self.assertEqual(SoftwareRequirement.objects.count(), req_count_before)
+        req_a.refresh_from_db()
+        req_retired.refresh_from_db()
+        self.assertTrue(req_a.is_active)
+        self.assertEqual(req_a.notes, '')
+        self.assertFalse(req_retired.is_active)
+
+    def test_create_software_requirement_validation_and_audit(self):
+        projector_a = Resource.objects.get(asset_tag='BIT-AIML-721A-03')
+        consumable_cat = ResourceCategory.objects.create(
+            name='Service Consumables',
+            slug='service-consumables',
+            is_consumable=True,
+        )
+        consumable_a = Resource(
+            asset_tag='TEST-SVC-CONS-01',
+            name='SATA Cable',
+            category=consumable_cat,
+            laboratory=self.lab_a,
+            quantity=3,
+            available_quantity=3,
+            storage_location='Room 721A',
+        )
+        consumable_a.save()
+
+        audit_before = AuditLog.objects.count()
+        with self.assertRaises(ValidationError) as ctx_blank:
+            create_software_requirement(
+                laboratory=self.lab_a,
+                actor=self.admin,
+                software_name='   ',
+            )
+        self.assertIn('software_name', ctx_blank.exception.message_dict)
+
+        with self.assertRaises(ValidationError) as ctx_cross:
+            create_software_requirement(
+                laboratory=self.lab_a,
+                actor=self.admin,
+                software_name='Cross Lab Resource App',
+                applicable_resource=self.res_b1,
+            )
+        self.assertIn('applicable_resource', ctx_cross.exception.message_dict)
+
+        with self.assertRaises(ValidationError) as ctx_proj:
+            create_software_requirement(
+                laboratory=self.lab_a,
+                actor=self.admin,
+                software_name='Projector Driver',
+                applicable_resource=projector_a,
+            )
+        self.assertIn('applicable_resource', ctx_proj.exception.message_dict)
+
+        with self.assertRaises(ValidationError) as ctx_cons:
+            create_software_requirement(
+                laboratory=self.lab_a,
+                actor=self.admin,
+                software_name='Cable Tester',
+                applicable_resource=consumable_a,
+            )
+        self.assertIn('applicable_resource', ctx_cons.exception.message_dict)
+
+        with self.assertRaises(ValidationError) as ctx_os:
+            create_software_requirement(
+                laboratory=self.lab_a,
+                actor=self.admin,
+                software_name='Bad OS App',
+                applicable_os_family='MACOS',
+            )
+        self.assertIn('applicable_os_family', ctx_os.exception.message_dict)
+
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        created = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.superuser,
+            software_name='  Power   BI   Desktop  ',
+            expected_version='  2.138.1452.0  ',
+            applicable_resource=self.res_a1,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            is_mandatory=True,
+            notes='  Install for BI lab.  ',
+        )
+        self.assertEqual(created.software_name, 'Power BI Desktop')
+        self.assertEqual(created.expected_version, '2.138.1452.0')
+        self.assertEqual(created.notes, 'Install for BI lab.')
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+        entry = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(entry.action, AuditLog.AuditAction.CREATE)
+        self.assertEqual(entry.target_model, 'SoftwareRequirement')
+        self.assertEqual(entry.target_object_id, str(created.pk))
+        self.assertEqual(entry.changes['event'], 'software_requirement_created')
+        self.assertEqual(entry.changes['laboratory'], self.lab_a.code)
+        self.assertEqual(entry.changes['software_name'], 'Power BI Desktop')
+        self.assertEqual(entry.changes['expected_version'], '2.138.1452.0')
+        self.assertEqual(entry.changes['applicable_resource_asset_tag'], self.res_a1.asset_tag)
+        self.assertTrue(entry.changes['is_mandatory'])
+        self.assertNotIn('license', json.dumps(entry.changes).lower())
+
+        # Duplicate normalized name rejected without adding an audit record
+        with self.assertRaises(ValidationError) as ctx_dup:
+            create_software_requirement(
+                laboratory=self.lab_a,
+                actor=self.incharge_a,
+                software_name='power bi desktop',
+            )
+        self.assertIn('software_name', ctx_dup.exception.message_dict)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+    def test_update_notes_retire_reactivate_noop_and_duplicate_conflict(self):
+        req = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='MongoDB',
+            expected_version='1.43.0',
+            notes='Initial note',
+        )
+        verif = record_workstation_verification(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+            submitted_items=[
+                {
+                    'software_name': 'MongoDB',
+                    'installed_version': '1.43.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                }
+            ],
+        )
+
+        # Notes update in place + no-op skip
+        audit_before = AuditLog.objects.count()
+        update_software_requirement_notes(
+            requirement=req,
+            actor=self.incharge_a,
+            notes='  Updated note  ',
+        )
+        req.refresh_from_db()
+        self.assertEqual(req.notes, 'Updated note')
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+        note_entry = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(note_entry.action, AuditLog.AuditAction.UPDATE)
+        self.assertEqual(note_entry.changes['event'], 'software_requirement_notes_updated')
+
+        # Identical notes (modulo outer whitespace) are a no-op with no audit
+        update_software_requirement_notes(
+            requirement=req,
+            actor=self.incharge_a,
+            notes='  Updated note  ',
+        )
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+        # Retire preserves verification snapshot + second retire is a no-op
+        retire_software_requirement(
+            requirement=req,
+            actor=self.incharge_a,
+            reason='Course revision',
+        )
+        req.refresh_from_db()
+        self.assertFalse(req.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 2)
+        self.assertEqual(
+            AuditLog.objects.order_by('-timestamp').first().changes['event'],
+            'software_requirement_retired',
+        )
+        self.assertTrue(
+            SoftwareVerificationItem.objects.filter(verification=verif, requirement=req).exists()
+        )
+
+        retire_software_requirement(requirement=req, actor=self.incharge_a, reason='Repeat')
+        self.assertEqual(AuditLog.objects.count(), audit_before + 2)
+
+        # Reactivate when no duplicate exists + second reactivate is a no-op
+        reactivate_software_requirement(requirement=req, actor=self.admin, reason='Restored')
+        req.refresh_from_db()
+        self.assertTrue(req.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 3)
+        self.assertEqual(
+            AuditLog.objects.order_by('-timestamp').first().changes['event'],
+            'software_requirement_reactivated',
+        )
+
+        reactivate_software_requirement(requirement=req, actor=self.admin)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 3)
+
+        # Duplicate conflict prevents reactivation without creating an audit record
+        retire_software_requirement(requirement=req, actor=self.admin)
+        create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.admin,
+            software_name='mongodb',
+            expected_version='7.0.0',
+        )
+        audit_before_conflict = AuditLog.objects.count()
+        with self.assertRaises(ValidationError) as ctx_conflict:
+            reactivate_software_requirement(requirement=req, actor=self.admin)
+        self.assertIn('software_name', ctx_conflict.exception.message_dict)
+        req.refresh_from_db()
+        self.assertFalse(req.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before_conflict)
+
+    def test_replace_requirement_atomic_success_noop_notes_only_and_rollback(self):
+        req = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='anaconda 3',
+            expected_version='5.2.0',
+            applicable_resource=self.res_a1,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            is_mandatory=True,
+            notes='Original note',
+        )
+        other_req = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='Tableau',
+            expected_version='2024.2',
+        )
+
+        # 1. Identical replacement is a no-op with no audit
+        audit_before = AuditLog.objects.count()
+        same_req = replace_software_requirement(
+            requirement=req,
+            actor=self.incharge_a,
+        )
+        self.assertEqual(same_req.pk, req.pk)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # 2. Notes-only replacement is rejected with ValidationError directing to update_software_requirement_notes()
+        with self.assertRaises(ValidationError) as ctx_notes:
+            replace_software_requirement(
+                requirement=req,
+                actor=self.incharge_a,
+                notes='Different note only',
+            )
+        self.assertIn('update_software_requirement_notes', str(ctx_notes.exception))
+        req.refresh_from_db()
+        self.assertTrue(req.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # 3. Colliding software name rolls back the retirement atomically and leaves no audit
+        with self.assertRaises(ValidationError) as ctx_dup:
+            replace_software_requirement(
+                requirement=req,
+                actor=self.incharge_a,
+                software_name='TABLEAU',
+            )
+        self.assertIn('software_name', ctx_dup.exception.message_dict)
+        req.refresh_from_db()
+        self.assertTrue(req.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+        self.assertEqual(other_req.is_active, True)
+
+        # 4. Successful replacement: case-only rename + version bump + widen resource scope to None (lab-wide)
+        replacement = replace_software_requirement(
+            requirement=req,
+            actor=self.incharge_a,
+            software_name='Anaconda 3',
+            expected_version='2024.10',
+            applicable_resource=None,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            reason='Annual lab image upgrade',
+        )
+        req.refresh_from_db()
+        self.assertFalse(req.is_active)
+        self.assertTrue(replacement.is_active)
+        self.assertNotEqual(replacement.pk, req.pk)
+        self.assertEqual(replacement.software_name, 'Anaconda 3')
+        self.assertEqual(replacement.expected_version, '2024.10')
+        self.assertIsNone(replacement.applicable_resource_id)
+        self.assertEqual(replacement.applicable_os_family, SoftwareRequirement.ApplicableOS.ANY)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+        rep_audit = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(rep_audit.action, AuditLog.AuditAction.UPDATE)
+        self.assertEqual(rep_audit.target_model, 'SoftwareRequirement')
+        self.assertEqual(rep_audit.target_object_id, str(replacement.pk))
+        self.assertEqual(rep_audit.changes['event'], 'software_requirement_replaced')
+        self.assertEqual(rep_audit.changes['retired_requirement_id'], str(req.pk))
+        self.assertEqual(rep_audit.changes['replacement_requirement_id'], str(replacement.pk))
+        self.assertEqual(rep_audit.changes['previous']['expected_version'], '5.2.0')
+        self.assertEqual(rep_audit.changes['new']['expected_version'], '2024.10')
+        self.assertEqual(rep_audit.changes['reason'], 'Annual lab image upgrade')
+
+        # 5. Replacing an already retired requirement is rejected
+        audit_before_retired = AuditLog.objects.count()
+        with self.assertRaises(ValidationError) as ctx_retired:
+            replace_software_requirement(
+                requirement=req,
+                actor=self.incharge_a,
+                expected_version='2025.01',
+            )
+        self.assertIn('is_active', ctx_retired.exception.message_dict)
+        self.assertEqual(AuditLog.objects.count(), audit_before_retired)
+
+    def test_requirement_integrity_error_converted_to_validation_error(self):
+        existing = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.admin,
+            software_name='Keil',
+        )
+        audit_before = AuditLog.objects.count()
+        with patch(
+            'apps.workstations.services._check_duplicate_active_requirement',
+            return_value=None,
+        ):
+            with patch.object(
+                SoftwareRequirement,
+                'full_clean',
+                return_value=None,
+            ):
+                with self.assertRaises(ValidationError) as ctx_create:
+                    create_software_requirement(
+                        laboratory=self.lab_a,
+                        actor=self.admin,
+                        software_name='keil',
+                    )
+                self.assertIn('software_name', ctx_create.exception.message_dict)
+                self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        other = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.admin,
+            software_name='Xilinx',
+        )
+        retired_dup = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            software_name='xilinx',
+            is_active=False,
+        )
+        audit_before_rollback = AuditLog.objects.count()
+        with patch(
+            'apps.workstations.services._check_duplicate_active_requirement',
+            return_value=None,
+        ):
+            with patch.object(SoftwareRequirement, 'full_clean', return_value=None):
+                with self.assertRaises(ValidationError) as ctx_rollback:
+                    replace_software_requirement(
+                        requirement=existing,
+                        actor=self.admin,
+                        software_name='xilinx',
+                        expected_version='14.7',
+                    )
+                self.assertIn('software_name', ctx_rollback.exception.message_dict)
+
+                with self.assertRaises(ValidationError) as ctx_reactivate:
+                    reactivate_software_requirement(
+                        requirement=retired_dup,
+                        actor=self.admin,
+                    )
+                self.assertIn('software_name', ctx_reactivate.exception.message_dict)
+        existing.refresh_from_db()
+        other.refresh_from_db()
+        retired_dup.refresh_from_db()
+        self.assertTrue(existing.is_active)
+        self.assertTrue(other.is_active)
+        self.assertFalse(retired_dup.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before_rollback)
+
+    def test_batch_compliance_parity_query_cap_empty_zero_and_tiebreaker(self):
+        # Empty list and empty generator -> 0 queries
+        with self.assertNumQueries(0):
+            self.assertEqual(compute_workstations_compliance_map([]), {})
+        with self.assertNumQueries(0):
+            self.assertEqual(compute_workstations_compliance_map(x for x in ()), {})
+
+        # Build diverse states across BOTH labs (721A and 721B)
+        # Lab A: mandatory ANY (Anaconda) + mandatory WINDOWS (Keil)
+        create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.admin,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            applicable_os_family=SoftwareRequirement.ApplicableOS.ANY,
+            is_mandatory=True,
+        )
+        create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.admin,
+            software_name='Keil',
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            is_mandatory=True,
+        )
+        # Lab B: optional only initially -> NOT_CONFIGURED / NO_REQUIREMENTS for ws_b
+        create_software_requirement(
+            laboratory=self.lab_b,
+            actor=self.admin,
+            software_name='Optional Viewer',
+            is_mandatory=False,
+        )
+
+        ws_a_compliant = self.ws_a
+        ws_a_non_compliant = self.ws_a_other_res
+        ws_a_unverified = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-SVC-03',
+        )
+        ws_a_unresolved_os = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-SVC-04',
+        )
+        confirm_workstation_os(
+            workstation=ws_a_unverified,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+        )
+
+        # Verify ws_a_compliant twice with identical timestamps to test deterministic -pk tie-breaker
+        v_older = record_workstation_verification(
+            workstation=ws_a_compliant,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {'software_name': 'Anaconda 3', 'result': SoftwareVerificationItem.CheckResult.MISSING},
+                {'software_name': 'Keil', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+            ],
+        )
+        v_newer = record_workstation_verification(
+            workstation=ws_a_compliant,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': 'Anaconda 3',
+                    'installed_version': '5.2.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                },
+                {'software_name': 'Keil', 'result': SoftwareVerificationItem.CheckResult.INSTALLED},
+            ],
+        )
+        fixed_ts = timezone.now()
+        WorkstationVerification.objects.filter(pk__in=[v_older.pk, v_newer.pk]).update(
+            verified_at=fixed_ts,
+            created_at=fixed_ts,
+        )
+        expected_winner_pk = max(v_older.pk, v_newer.pk)
+
+        record_workstation_verification(
+            workstation=ws_a_non_compliant,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+            submitted_items=[
+                {'software_name': 'Anaconda 3', 'result': SoftwareVerificationItem.CheckResult.OUTDATED},
+            ],
+        )
+
+        all_ws = [
+            ws_a_compliant,
+            ws_a_non_compliant,
+            ws_a_unverified,
+            ws_a_unresolved_os,
+            self.ws_b,
+        ]
+        # Re-fetch materialized list fresh (simulating a single list view queryset)
+        fresh_ws = list(
+            Workstation.objects.filter(pk__in=[w.pk for w in all_ws]).order_by('code')
+        )
+
+        # Maximum 3 queries for the entire multi-lab batch
+        with self.assertNumQueries(3):
+            batch_map = compute_workstations_compliance_map(fresh_ws)
+
+        self.assertEqual(set(batch_map.keys()), {w.pk for w in fresh_ws})
+
+        # Exact parity with single-workstation compute_workstation_compliance()
+        for ws in fresh_ws:
+            single_res = compute_workstation_compliance(ws)
+            self.assertEqual(batch_map[ws.pk], single_res)
+
+        # Explicit state/reason assertions across every category
+        self.assertEqual(batch_map[ws_a_compliant.pk].latest_verification.pk, expected_winner_pk)
+        self.assertEqual(batch_map[ws_a_non_compliant.pk].state, ComplianceState.NON_COMPLIANT)
+        self.assertEqual(batch_map[ws_a_non_compliant.pk].reason_code, ComplianceReason.REQUIREMENTS_UNSATISFIED)
+        self.assertEqual(batch_map[ws_a_unverified.pk].state, ComplianceState.NOT_YET_VERIFIED)
+        self.assertEqual(batch_map[ws_a_unverified.pk].reason_code, ComplianceReason.NO_VERIFICATION)
+        self.assertEqual(batch_map[ws_a_unresolved_os.pk].state, ComplianceState.NOT_CONFIGURED)
+        self.assertEqual(batch_map[ws_a_unresolved_os.pk].reason_code, ComplianceReason.OS_NOT_RECORDED)
+        self.assertEqual(batch_map[self.ws_b.pk].state, ComplianceState.NOT_CONFIGURED)
+        self.assertEqual(batch_map[self.ws_b.pk].reason_code, ComplianceReason.NO_REQUIREMENTS)
+
+        # Generator input is materialized exactly once and yields identical map
+        def ws_generator():
+            yield from fresh_ws
+
+        gen_map = compute_workstations_compliance_map(ws_generator())
+        self.assertEqual(gen_map, batch_map)
+
+    def test_compliance_summary_excludes_decommissioned_and_separates_statuses(self):
+        create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.admin,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            is_mandatory=True,
+        )
+        ws_op = self.ws_a
+        ws_op.status = Workstation.OperationalStatus.OPERATIONAL
+        ws_op.save(update_fields=['status'])
+
+        ws_maint = self.ws_a_other_res
+        ws_maint.status = Workstation.OperationalStatus.UNDER_MAINTENANCE
+        ws_maint.save(update_fields=['status'])
+
+        ws_oos = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-SUM-03',
+            status=Workstation.OperationalStatus.OUT_OF_SERVICE,
+        )
+        ws_decomm = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-SUM-04',
+            status=Workstation.OperationalStatus.DECOMMISSIONED,
+        )
+        # Lab B has no mandatory requirements -> NOT_CONFIGURED / NO_REQUIREMENTS
+        ws_no_req = self.ws_b
+
+        record_workstation_verification(
+            workstation=ws_op,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': 'Anaconda 3',
+                    'installed_version': '5.2.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                }
+            ],
+        )
+        record_workstation_verification(
+            workstation=ws_maint,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.LINUX,
+            submitted_items=[
+                {'software_name': 'Anaconda 3', 'result': SoftwareVerificationItem.CheckResult.MISSING}
+            ],
+        )
+
+        workstations = [ws_op, ws_maint, ws_oos, ws_decomm, ws_no_req]
+        summary = summarize_workstation_compliance(x for x in workstations)
+
+        self.assertEqual(summary['total_input_count'], 5)
+        self.assertEqual(summary['total_active_workstations'], 4)
+        self.assertEqual(summary['decommissioned_excluded_count'], 1)
+        self.assertEqual(summary['verified_active_count'], 2)
+        self.assertNotIn('compliance_percentage', summary)
+
+        self.assertEqual(summary['status_counts'][Workstation.OperationalStatus.OPERATIONAL], 1)
+        self.assertEqual(summary['status_counts'][Workstation.OperationalStatus.UNDER_MAINTENANCE], 1)
+        self.assertEqual(summary['status_counts'][Workstation.OperationalStatus.OUT_OF_SERVICE], 1)
+        self.assertEqual(summary['status_counts'][Workstation.OperationalStatus.DECOMMISSIONED], 1)
+        self.assertEqual(summary['status_counts'][Workstation.OperationalStatus.UNKNOWN], 1)
+
+        self.assertEqual(summary['compliance_counts'][ComplianceState.COMPLIANT], 1)
+        self.assertEqual(summary['compliance_counts'][ComplianceState.NON_COMPLIANT], 1)
+        self.assertEqual(summary['compliance_counts'][ComplianceState.NOT_YET_VERIFIED], 1)
+        self.assertEqual(summary['compliance_counts'][ComplianceState.NOT_CONFIGURED], 1)
+        self.assertEqual(sum(summary['compliance_counts'].values()), 4)
+        self.assertEqual(sum(summary['reason_counts'].values()), 4)
+
+        # Reusing a precomputed compliance_map executes 0 queries
+        precomputed = compute_workstations_compliance_map(workstations)
+        with self.assertNumQueries(0):
+            reused_summary = summarize_workstation_compliance(
+                workstations,
+                compliance_map=precomputed,
+            )
+        self.assertEqual(reused_summary, summary)
+
+    def test_get_verifier_display_name_privacy_and_missing_account(self):
+        self.assertEqual(get_verifier_display_name(None), 'account removed')
+
+        self.incharge_a.first_name = 'Priya'
+        self.incharge_a.last_name = 'Nair'
+        self.incharge_a.save(update_fields=['first_name', 'last_name'])
+        display_full = get_verifier_display_name(self.incharge_a)
+        self.assertEqual(display_full, 'Priya Nair')
+        self.assertNotIn(self.incharge_a.email, display_full)
+        self.assertNotIn(self.incharge_a.university_id, display_full)
+
+        self.incharge_b.first_name = ''
+        self.incharge_b.last_name = ''
+        self.incharge_b.save(update_fields=['first_name', 'last_name'])
+        display_user = get_verifier_display_name(self.incharge_b)
+        self.assertEqual(display_user, 'svc_incharge_b')
+        self.assertNotIn(self.incharge_b.email, display_user)
+        self.assertNotIn(self.incharge_b.university_id, display_user)
+
+
+class SoftwareRequirementConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        call_command('seed_aiml_inventory')
+        self.lab_a = Laboratory.objects.get(room_number='721A')
+        self.admin = User.objects.create_user(
+            username='sw_conc_admin',
+            email='sw_conc_admin@college.edu',
+            university_id='ADM-SW-CONC',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            must_change_password=False,
+        )
+
+    def test_concurrent_requirement_create_allows_only_one_and_converts_integrity_error(self):
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def worker(name_variant):
+            try:
+                barrier.wait(timeout=5)
+                req = create_software_requirement(
+                    laboratory=self.lab_a,
+                    actor=self.admin,
+                    software_name=name_variant,
+                )
+                with lock:
+                    outcomes.append(('ok', req.pk))
+            except ValidationError as exc:
+                with lock:
+                    outcomes.append(('validation_error', str(exc)))
+            except Exception as exc:
+                with lock:
+                    outcomes.append(('unexpected', type(exc).__name__, str(exc)))
+            finally:
+                connections.close_all()
+
+        t1 = threading.Thread(target=worker, args=('Anaconda 3',))
+        t2 = threading.Thread(target=worker, args=('anaconda 3',))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        self.assertFalse(t1.is_alive(), "First worker thread did not finish.")
+        self.assertFalse(t2.is_alive(), "Second worker thread did not finish.")
+
+        self.assertEqual(
+            SoftwareRequirement.objects.filter(
+                laboratory=self.lab_a,
+                is_active=True,
+                software_name__iexact='anaconda 3',
+            ).count(),
+            1,
+        )
+        statuses = sorted(item[0] for item in outcomes)
+        self.assertEqual(statuses, ['ok', 'validation_error'])
+        self.assertEqual(
+            AuditLog.objects.filter(
+                target_model='SoftwareRequirement',
+                changes__event='software_requirement_created',
+            ).count(),
+            1,
+        )
 
 
 class WorkstationWebViewsAndFormsTests(TestCase):
