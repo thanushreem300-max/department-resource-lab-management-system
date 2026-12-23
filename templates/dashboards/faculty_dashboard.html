@@ -13,14 +13,20 @@
         </p>
     </div>
     <div class="d-flex flex-wrap gap-2">
-        <a href="{% url 'maintenance:faculty_reports' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <a href="{% url 'departments:reservation_create' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-calendar-plus me-1"></i>Request a Lab
+        </a>
+        <a href="{% url 'departments:reservation_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-calendar2-week me-1"></i>My Lab Reservations
+        </a>
+        <a href="{% url 'departments:reservation_schedule' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-calendar3 me-1"></i>View Lab Schedule
+        </a>
+        <a href="{% url 'maintenance:faculty_reports' %}" class="btn btn-sm btn-outline-secondary">
             <i class="bi bi-clipboard-data me-1"></i>Lab Reports
         </a>
-        <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-dark">
+        <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-secondary">
             <i class="bi bi-box-seam me-1"></i>Inventory Catalog
-        </a>
-        <a href="{% url 'users:profile' %}" class="btn btn-sm btn-outline-secondary">
-            <i class="bi bi-person-badge me-1"></i>My Profile
         </a>
     </div>
 </div>
@@ -54,13 +60,15 @@
         </div>
     </div>
     <div class="col-sm-6 col-lg-3">
-        <div class="drlms-stat-card p-3 h-100">
-            <div class="d-flex justify-content-between align-items-center">
-                <span class="text-muted small fw-semibold text-uppercase">My Lab Reservations</span>
-                <i class="bi bi-calendar-check text-navy fs-5"></i>
+        <a href="{% url 'departments:reservation_list' %}" class="text-decoration-none d-block h-100">
+            <div class="drlms-stat-card p-3 h-100">
+                <div class="d-flex justify-content-between align-items-center">
+                    <span class="text-muted small fw-semibold text-uppercase">My Lab Reservations</span>
+                    <i class="bi bi-calendar-check text-navy fs-5"></i>
+                </div>
+                <div class="h3 fw-bold text-navy mt-2 mb-0">{{ my_reservations_count }}</div>
             </div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ my_reservations_count }}</div>
-        </div>
+        </a>
     </div>
 </div>
 
@@ -104,17 +112,21 @@
 
     <div class="col-lg-4">
         <div class="drlms-card h-100">
-            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center gap-2">
                 <h6 class="fw-bold text-navy mb-0"><i class="bi bi-building me-2 text-cyan-dark"></i>Department Laboratories</h6>
+                <a href="{% url 'departments:reservation_schedule' %}" class="btn btn-sm btn-outline-secondary">View Lab Schedule</a>
             </div>
             <ul class="list-group list-group-flush">
                 {% for lab in department_labs %}
-                    <li class="list-group-item d-flex justify-content-between align-items-center">
+                    <li class="list-group-item d-flex justify-content-between align-items-center gap-2">
                         <div>
                             <div class="fw-semibold text-navy">{{ lab.name }}</div>
                             <small class="text-muted">{{ lab.code }} &bull; Room {{ lab.room_number }}</small>
                         </div>
-                        <span class="badge drlms-navy-badge">{{ lab.seating_capacity }} seats</span>
+                        <div class="text-end text-nowrap">
+                            <span class="badge drlms-navy-badge d-block mb-1">{{ lab.seating_capacity }} seats</span>
+                            <a href="{% url 'departments:reservation_schedule' %}?laboratory={{ lab.pk|urlencode }}" class="small text-decoration-none">Schedule</a>
+                        </div>
                     </li>
                 {% empty %}
                     <li class="list-group-item text-center text-muted py-4 small">No active laboratories registered for your department yet.</li>

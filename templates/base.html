@@ -61,6 +61,12 @@
                         </a>
                     {% endif %}
 
+                    {% if user.is_student or user.is_faculty or user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'departments' %}{% if request.resolver_match.url_name == 'reservation_list' or request.resolver_match.url_name == 'reservation_create' or request.resolver_match.url_name == 'reservation_schedule' or request.resolver_match.url_name == 'reservation_detail' or request.resolver_match.url_name == 'reservation_approve' or request.resolver_match.url_name == 'reservation_reject' or request.resolver_match.url_name == 'reservation_cancel' %}active{% endif %}{% endif %}" href="{% url 'departments:reservation_list' %}">
+                            <i class="bi bi-calendar2-week-fill me-2"></i>Lab Reservations
+                        </a>
+                    {% endif %}
+
                     {% if user.is_student %}
                         <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'report_problem' %}active{% endif %}" href="{% url 'maintenance:report_problem' %}">
                             <i class="bi bi-exclamation-triangle-fill me-2"></i>Report a Lab Problem
@@ -77,7 +83,7 @@
                     {% endif %}
 
                     {% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}
-                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'departments' and request.resolver_match.url_name != 'department_overview' %}active{% endif %}" href="{% url 'departments:managed_labs' %}">
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'departments' %}{% if request.resolver_match.url_name == 'managed_labs' or request.resolver_match.url_name == 'manage_lab' %}active{% endif %}{% endif %}" href="{% url 'departments:managed_labs' %}">
                             <i class="bi bi-building-gear me-2"></i>{% if user.is_admin_or_hod or user.is_superuser %}All Laboratories{% else %}My Laboratories{% endif %}
                         </a>
                         <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'maintenance' %}active{% endif %}" href="{% url 'maintenance:ticket_list' %}">

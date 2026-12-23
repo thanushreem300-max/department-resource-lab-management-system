@@ -1,0 +1,88 @@
+{% extends 'base.html' %}
+{% load crispy_forms_tags %}
+
+{% block title %}Cancel Reservation: {{ reservation.title }} | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb small mb-0">
+        <li class="breadcrumb-item"><a href="{% url 'dashboard' %}" class="text-decoration-none">Dashboard</a></li>
+        <li class="breadcrumb-item"><a href="{% url 'departments:reservation_list' %}" class="text-decoration-none">Lab Reservations</a></li>
+        <li class="breadcrumb-item"><a href="{% url 'departments:reservation_detail' reservation.pk %}" class="text-decoration-none">Reservation Detail</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Cancel</li>
+    </ol>
+</nav>
+
+<div class="row justify-content-center">
+    <div class="col-lg-7">
+        <div class="drlms-card">
+            <div class="px-4 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                    <h5 class="fw-bold text-navy mb-0"><i class="bi bi-slash-circle me-2 text-warning"></i>{{ action_label|default:"Cancel Reservation" }}</h5>
+                    <small class="text-muted">{{ reservation.title }} &bull; {{ reservation.laboratory.name }} ({{ reservation.laboratory.code }})</small>
+                </div>
+                <a href="{% url 'departments:reservation_detail' reservation.pk %}" class="btn btn-sm btn-outline-secondary">
+                    <i class="bi bi-arrow-left me-1"></i>Back
+                </a>
+            </div>
+            <div class="p-4">
+                <div class="p-3 rounded-2 border drlms-surface-muted mb-3 small">
+                    <div class="fw-semibold text-navy mb-1">{{ reservation.title }}</div>
+                    <div class="text-muted mb-1">
+                        {{ reservation.laboratory.code }} (Room {{ reservation.laboratory.room_number }})
+                        &bull; {{ reservation.reservation_date|date:"d M Y" }}
+                        &bull; {{ reservation.start_time|time:"H:i" }} – {{ reservation.end_time|time:"H:i" }}
+                        &bull; {{ reservation.expected_attendees }} attendee{{ reservation.expected_attendees|pluralize }}
+                    </div>
+                    <div class="text-muted">
+                        Requested by: <strong class="text-navy">{{ requester_display }}</strong>
+                        &bull; Current Status: <strong class="text-navy">{{ reservation.get_status_display }}</strong>
+                    </div>
+                    {% if reservation.purpose %}
+                        <div class="text-muted mt-2 pt-2 border-top">{{ reservation.purpose|truncatechars:240 }}</div>
+                    {% endif %}
+                </div>
+
+                <div class="alert alert-light border small text-muted mb-3">
+                    <div class="fw-semibold text-navy mb-1"><i class="bi bi-info-circle me-1"></i>Impact of Cancellation</div>
+                    <ul class="mb-0 ps-3">
+                        <li>The reservation status will change to <strong>Cancelled</strong> and its time slot will be released for new bookings.</li>
+                        <li>Requesters can cancel only their own pending requests. Lab In-Charges and Admins can cancel pending or approved reservations within their scope.</li>
+                        <li>This action is recorded in the audit log along with any optional remarks.</li>
+                    </ul>
+                </div>
+
+                {% if can_confirm_action %}
+                    <form method="post" novalidate>
+                        {% csrf_token %}
+                        {{ form|crispy }}
+                        <div class="d-flex flex-wrap gap-2 mt-3">
+                            <button type="submit" class="btn btn-danger fw-semibold">
+                                <i class="bi bi-slash-circle me-1"></i>Confirm Cancellation
+                            </button>
+                            <a href="{% url 'departments:reservation_detail' reservation.pk %}" class="btn btn-outline-secondary">Keep Reservation</a>
+                        </div>
+                    </form>
+                {% else %}
+                    {% if form.non_field_errors %}
+                        <div class="alert alert-danger small mb-3" role="alert">
+                            {% for error in form.non_field_errors %}
+                                <div>{{ error }}</div>
+                            {% endfor %}
+                        </div>
+                    {% endif %}
+                    <div class="alert alert-warning border small mb-3" role="alert">
+                        <i class="bi bi-exclamation-triangle me-1"></i>
+                        {% if not is_reservation_manager and reservation.status == 'APPROVED' %}
+                            Approved reservations cannot be cancelled directly by the requester. Please contact the Lab In-Charge or Admin to cancel this booking.
+                        {% else %}
+                            This reservation cannot be cancelled in its current status (<strong>{{ reservation.get_status_display }}</strong>).
+                        {% endif %}
+                    </div>
+                    <a href="{% url 'departments:reservation_detail' reservation.pk %}" class="btn btn-outline-secondary">Back to Reservation Details</a>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

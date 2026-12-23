@@ -16,6 +16,9 @@
         <a href="{% url 'departments:managed_labs' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
             <i class="bi bi-building-gear me-1"></i>Manage Assigned Labs
         </a>
+        <a href="{% url 'departments:reservation_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-calendar2-week me-1"></i>Manage Reservations ({{ pending_reservations_count }})
+        </a>
         <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-dark">
             <i class="bi bi-box-seam me-1"></i>Inventory
         </a>
@@ -113,9 +116,12 @@
 
     <div class="col-lg-6">
         <div class="drlms-card h-100">
-            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
-                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-calendar2-week me-2 text-cyan-dark"></i>Pending Lab Reservations</h6>
-                <span class="badge bg-light text-dark border">{{ pending_reservations_count }}</span>
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <h6 class="fw-bold text-navy mb-0">
+                    <i class="bi bi-calendar2-week me-2 text-cyan-dark"></i>Pending Lab Reservations
+                    <span class="badge drlms-navy-badge ms-1">{{ pending_reservations_count }}</span>
+                </h6>
+                <a href="{% url 'departments:reservation_list' %}?status=PENDING" class="btn btn-sm btn-outline-secondary">Manage Reservations</a>
             </div>
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
@@ -131,9 +137,11 @@
                         {% for res in pending_reservations %}
                             <tr>
                                 <td class="fw-semibold text-navy">{{ res.laboratory.code }}</td>
-                                <td>{{ res.title }}</td>
-                                <td class="small">{{ res.requested_by.university_id }}</td>
-                                <td class="small text-muted">{{ res.reservation_date }} {{ res.start_time|time:"H:i" }}</td>
+                                <td>
+                                    <a href="{% url 'departments:reservation_detail' res.pk %}" class="text-navy text-decoration-none">{{ res.title }}</a>
+                                </td>
+                                <td class="small">{{ res.requested_by.get_full_name|default:res.requested_by.username }}</td>
+                                <td class="small text-muted text-nowrap">{{ res.reservation_date|date:"d M Y" }} {{ res.start_time|time:"H:i" }}</td>
                             </tr>
                         {% empty %}
                             <tr>

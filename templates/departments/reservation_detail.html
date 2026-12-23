@@ -1,0 +1,186 @@
+{% extends 'base.html' %}
+
+{% block title %}{{ reservation.title }} | Lab Reservations | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb small mb-0">
+        <li class="breadcrumb-item"><a href="{% url 'dashboard' %}" class="text-decoration-none">Dashboard</a></li>
+        <li class="breadcrumb-item"><a href="{% url 'departments:reservation_list' %}" class="text-decoration-none">Lab Reservations</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Reservation Detail</li>
+    </ol>
+</nav>
+
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+            <h2 class="h3 fw-bold text-navy mb-0">{{ reservation.title }}</h2>
+            {% if reservation.status == 'APPROVED' %}
+                <span class="badge bg-success badge-status">{{ reservation.get_status_display }}</span>
+            {% elif reservation.status == 'PENDING' %}
+                <span class="badge bg-warning text-dark badge-status">{{ reservation.get_status_display }}</span>
+            {% elif reservation.status == 'REJECTED' %}
+                <span class="badge bg-danger badge-status">{{ reservation.get_status_display }}</span>
+            {% else %}
+                <span class="badge bg-secondary badge-status">{{ reservation.get_status_display }}</span>
+            {% endif %}
+        </div>
+        <p class="text-muted small mb-0">
+            {{ reservation.laboratory.name }} ({{ reservation.laboratory.code }})
+            &bull; {{ reservation.reservation_date|date:"d M Y" }}
+            &bull; {{ reservation.start_time|time:"H:i" }} – {{ reservation.end_time|time:"H:i" }}
+        </p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        {% if can_approve %}
+            <a href="{% url 'departments:reservation_approve' reservation.pk %}" class="btn btn-sm btn-success fw-semibold">
+                <i class="bi bi-check-circle me-1"></i>Approve
+            </a>
+        {% endif %}
+        {% if can_reject %}
+            <a href="{% url 'departments:reservation_reject' reservation.pk %}" class="btn btn-sm btn-outline-danger">
+                <i class="bi bi-x-circle me-1"></i>Reject
+            </a>
+        {% endif %}
+        {% if can_cancel %}
+            <a href="{% url 'departments:reservation_cancel' reservation.pk %}" class="btn btn-sm btn-outline-warning text-dark">
+                <i class="bi bi-slash-circle me-1"></i>Cancel
+            </a>
+        {% endif %}
+        <a href="{% url 'departments:reservation_schedule' %}?laboratory={{ reservation.laboratory_id|urlencode }}&amp;date={{ reservation.reservation_date|date:'Y-m-d'|urlencode }}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-calendar3 me-1"></i>Day Schedule
+        </a>
+        <a href="{% url 'departments:reservation_list' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-arrow-left me-1"></i>Back to Reservations
+        </a>
+    </div>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-8">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-calendar2-check me-2 text-cyan-dark"></i>Reservation Details</h6>
+            </div>
+            <div class="p-4">
+                <dl class="row small mb-0">
+                    <dt class="col-sm-4 text-muted mb-2">Event / Practical Title</dt>
+                    <dd class="col-sm-8 fw-semibold text-navy mb-2">{{ reservation.title }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Laboratory</dt>
+                    <dd class="col-sm-8 mb-2">
+                        <span class="fw-semibold text-navy">{{ reservation.laboratory.name }}</span>
+                        ({{ reservation.laboratory.code }}, {{ reservation.laboratory.building }}, Room {{ reservation.laboratory.room_number }})
+                    </dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Department</dt>
+                    <dd class="col-sm-8 mb-2">{{ reservation.laboratory.department.name }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Reservation Date</dt>
+                    <dd class="col-sm-8 mb-2">{{ reservation.reservation_date|date:"l, d M Y" }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Time Slot</dt>
+                    <dd class="col-sm-8 mb-2">{{ reservation.start_time|time:"H:i" }} – {{ reservation.end_time|time:"H:i" }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Expected Attendees</dt>
+                    <dd class="col-sm-8 mb-2">{{ reservation.expected_attendees }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Purpose &amp; Justification</dt>
+                    <dd class="col-sm-8 mb-2">{{ reservation.purpose|default:"—"|linebreaksbr }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Decision Remarks</dt>
+                    <dd class="col-sm-8 mb-2">{{ reservation.decision_notes|default:"—"|linebreaksbr }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-0">Submitted At</dt>
+                    <dd class="col-sm-8 text-muted mb-0">{{ reservation.created_at|date:"d M Y, H:i" }}</dd>
+                </dl>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-4">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-info-circle me-2 text-cyan-dark"></i>Status &amp; Summary</h6>
+            </div>
+            <div class="p-4">
+                <dl class="row small mb-0">
+                    <dt class="col-sm-5 text-muted mb-2">Current Status</dt>
+                    <dd class="col-sm-7 fw-semibold text-navy mb-2">{{ reservation.get_status_display }}</dd>
+
+                    <dt class="col-sm-5 text-muted mb-2">Requested By</dt>
+                    <dd class="col-sm-7 mb-2">{{ requester_display }}</dd>
+
+                    <dt class="col-sm-5 text-muted mb-2">Reviewed By</dt>
+                    <dd class="col-sm-7 mb-2">{{ approver_display|default:"—" }}</dd>
+
+                    <dt class="col-sm-5 text-muted mb-2">Lab Capacity</dt>
+                    <dd class="col-sm-7 mb-2">{{ reservation.laboratory.seating_capacity }} seats</dd>
+
+                    <dt class="col-sm-5 text-muted mb-0">Lab Status</dt>
+                    <dd class="col-sm-7 mb-0">
+                        {% if reservation.laboratory.is_active %}
+                            <span class="badge bg-success badge-status">Operational</span>
+                        {% else %}
+                            <span class="badge bg-secondary badge-status">Inactive</span>
+                        {% endif %}
+                    </dd>
+                </dl>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% if is_reservation_manager %}
+    <div class="drlms-card mt-4">
+        <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+            <h6 class="fw-bold text-navy mb-0"><i class="bi bi-journal-check me-2 text-cyan-dark"></i>Recent Audit History</h6>
+            <span class="badge bg-light text-dark border">Latest {{ recent_audit_entries|length }}</span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th>Timestamp</th>
+                        <th>Actor</th>
+                        <th>Action</th>
+                        <th>Summary</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entry in recent_audit_entries %}
+                        <tr>
+                            <td class="small text-muted text-nowrap">{{ entry.timestamp|date:"d M Y, H:i" }}</td>
+                            <td class="small fw-semibold text-navy">{{ entry.actor_display }}</td>
+                            <td><span class="badge bg-light text-dark border">{{ entry.action_display }}</span></td>
+                            <td class="small text-muted">
+                                {% if entry.changes.event == 'lab_reservation_created' %}
+                                    Submitted for {{ entry.changes.laboratory }}
+                                    ({{ entry.changes.reservation_date }} {{ entry.changes.start_time }}–{{ entry.changes.end_time }})
+                                {% elif entry.changes.event == 'lab_reservation_approved' %}
+                                    Approved ({{ entry.changes.previous_status }} &rarr; {{ entry.changes.new_status }})
+                                    {% if entry.changes.decision_notes %}&bull; {{ entry.changes.decision_notes }}{% endif %}
+                                {% elif entry.changes.event == 'lab_reservation_rejected' %}
+                                    Rejected ({{ entry.changes.previous_status }} &rarr; {{ entry.changes.new_status }})
+                                    {% if entry.changes.decision_notes %}&bull; {{ entry.changes.decision_notes }}{% endif %}
+                                {% elif entry.changes.event == 'lab_reservation_cancelled' %}
+                                    Cancelled ({{ entry.changes.previous_status }} &rarr; {{ entry.changes.new_status }})
+                                    {% if entry.changes.decision_notes %}&bull; {{ entry.changes.decision_notes }}{% endif %}
+                                {% else %}
+                                    {{ entry.changes.event|default:"Recorded change" }}
+                                {% endif %}
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="4" class="text-center text-muted py-4 small">
+                                No audit log entries recorded for this reservation yet.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+{% endif %}
+{% endblock %}

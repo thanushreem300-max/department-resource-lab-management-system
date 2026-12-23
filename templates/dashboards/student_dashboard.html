@@ -13,10 +13,16 @@
         </p>
     </div>
     <div class="d-flex flex-wrap gap-2">
-        <a href="{% url 'maintenance:report_problem' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <a href="{% url 'departments:reservation_create' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+            <i class="bi bi-calendar-plus me-1"></i>Request a Lab
+        </a>
+        <a href="{% url 'departments:reservation_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-calendar2-week me-1"></i>View My Reservations
+        </a>
+        <a href="{% url 'maintenance:report_problem' %}" class="btn btn-sm btn-outline-dark">
             <i class="bi bi-exclamation-triangle me-1"></i>Report a Lab Problem
         </a>
-        <a href="{% url 'maintenance:student_list' %}" class="btn btn-sm btn-outline-dark">
+        <a href="{% url 'maintenance:student_list' %}" class="btn btn-sm btn-outline-secondary">
             <i class="bi bi-journal-text me-1"></i>My Complaints
         </a>
         <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-secondary">
@@ -54,13 +60,15 @@
         </div>
     </div>
     <div class="col-sm-6 col-xl-3">
-        <div class="drlms-stat-card p-3 h-100">
-            <div class="d-flex justify-content-between align-items-center">
-                <span class="text-muted small fw-semibold text-uppercase">Lab Reservations</span>
-                <i class="bi bi-calendar-event text-navy fs-5"></i>
+        <a href="{% url 'departments:reservation_list' %}" class="text-decoration-none d-block h-100">
+            <div class="drlms-stat-card p-3 h-100">
+                <div class="d-flex justify-content-between align-items-center">
+                    <span class="text-muted small fw-semibold text-uppercase">Lab Reservations</span>
+                    <i class="bi bi-calendar-event text-navy fs-5"></i>
+                </div>
+                <div class="h3 fw-bold text-navy mt-2 mb-0">{{ reservations_count }}</div>
             </div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ reservations_count }}</div>
-        </div>
+        </a>
     </div>
 </div>
 
@@ -106,9 +114,9 @@
 
     <div class="col-lg-5">
         <div class="drlms-card h-100">
-            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center gap-2">
                 <h6 class="fw-bold text-navy mb-0"><i class="bi bi-calendar-event me-2 text-cyan-dark"></i>My Lab Reservations</h6>
-                <span class="badge bg-light text-dark border">{{ reservations_count }}</span>
+                <a href="{% url 'departments:reservation_list' %}" class="btn btn-sm btn-outline-secondary">View All ({{ reservations_count }})</a>
             </div>
             <div class="table-responsive">
                 <table class="table table-hover align-middle mb-0">
@@ -122,8 +130,10 @@
                     <tbody>
                         {% for res in recent_reservations %}
                             <tr>
-                                <td class="fw-semibold text-navy">{{ res.laboratory.code }}</td>
-                                <td class="small">{{ res.reservation_date }} ({{ res.start_time|time:"H:i" }}-{{ res.end_time|time:"H:i" }})</td>
+                                <td class="fw-semibold text-navy">
+                                    <a href="{% url 'departments:reservation_detail' res.pk %}" class="text-navy text-decoration-none">{{ res.laboratory.code }}</a>
+                                </td>
+                                <td class="small">{{ res.reservation_date|date:"d M Y" }} ({{ res.start_time|time:"H:i" }}–{{ res.end_time|time:"H:i" }})</td>
                                 <td><span class="badge bg-info text-dark badge-status">{{ res.get_status_display }}</span></td>
                             </tr>
                         {% empty %}

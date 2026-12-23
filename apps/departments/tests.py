@@ -1,5 +1,6 @@
 import datetime
 import json
+import re
 import threading
 from unittest.mock import patch
 
@@ -7,7 +8,8 @@ from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, connections
-from django.test import TestCase, TransactionTestCase
+from django.test import Client, TestCase, TransactionTestCase
+from django.urls import reverse
 from django.utils import timezone
 from psycopg2.extras import DateTimeTZRange
 
@@ -683,3 +685,889 @@ class LabReservationConcurrencyTests(TransactionTestCase):
             ).count(),
             1,
         )
+
+
+class LabReservationWebIntegrationTests(TestCase):
+    """End-to-end Stage 5C tests covering views, templates, CSRF, navigation, dashboards, and privacy."""
+
+    def setUp(self):
+        call_command('seed_aiml_inventory')
+        self.dept_aiml = Department.objects.get(code='AIML')
+        self.dept_other = Department.objects.create(
+            name='Computer Science & Engineering',
+            code='CSE',
+        )
+        self.lab_a = Laboratory.objects.get(room_number='721A')
+        self.lab_b = Laboratory.objects.get(room_number='721B')
+        self.lab_other_dept = Laboratory.objects.create(
+            department=self.dept_other,
+            name='CSE Systems Lab',
+            code='CSE-LAB-101',
+            building='Main Block',
+            room_number='101',
+            seating_capacity=30,
+            total_workstations=20,
+            is_active=True,
+        )
+        self.lab_inactive = Laboratory.objects.create(
+            department=self.dept_aiml,
+            name='Inactive Maintenance Lab',
+            code='AIML-LAB-OLD',
+            building='Block C',
+            room_number='799',
+            seating_capacity=20,
+            total_workstations=10,
+            is_active=False,
+        )
+
+        self.incharge_a = User.objects.create_user(
+            username='web_incharge_a',
+            email='web_incharge_a@college.edu',
+            university_id='STF-WEB-A',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            first_name='Vikram',
+            last_name='Desai',
+            must_change_password=False,
+        )
+        self.lab_a.in_charge = self.incharge_a
+        self.lab_a.save(update_fields=['in_charge'])
+
+        self.incharge_b = User.objects.create_user(
+            username='web_incharge_b',
+            email='web_incharge_b@college.edu',
+            university_id='STF-WEB-B',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            first_name='Meera',
+            last_name='Kulkarni',
+            must_change_password=False,
+        )
+        self.lab_b.in_charge = self.incharge_b
+        self.lab_b.save(update_fields=['in_charge'])
+
+        self.admin = User.objects.create_user(
+            username='web_admin',
+            email='web_admin@college.edu',
+            university_id='ADM-WEB-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            department=self.dept_aiml,
+            first_name='Kavita',
+            last_name='Sharma',
+            must_change_password=False,
+        )
+        self.superuser = User.objects.create_superuser(
+            username='web_super',
+            email='web_super@college.edu',
+            university_id='SUP-WEB-01',
+            password='Password123!',
+        )
+        self.faculty = User.objects.create_user(
+            username='web_faculty',
+            email='web_faculty@college.edu',
+            university_id='FAC-WEB-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            first_name='Rohan',
+            last_name='Iyer',
+            must_change_password=False,
+        )
+        self.faculty_hod = User.objects.create_user(
+            username='web_faculty_hod',
+            email='web_faculty_hod@college.edu',
+            university_id='FAC-WEB-HOD',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            first_name='Anita',
+            last_name='Patil',
+            must_change_password=False,
+        )
+        self.dept_aiml.hod = self.faculty_hod
+        self.dept_aiml.save(update_fields=['hod'])
+
+        self.student_a = User.objects.create_user(
+            username='web_student_a',
+            email='web_student_a@college.edu',
+            university_id='1BI22AI601',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept_aiml,
+            first_name='Aarav',
+            last_name='Mehta',
+            must_change_password=False,
+        )
+        self.student_b = User.objects.create_user(
+            username='web_student_b',
+            email='web_student_b@college.edu',
+            university_id='1BI22AI602',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept_aiml,
+            first_name='Diya',
+            last_name='Nair',
+            must_change_password=False,
+        )
+        self.student_nodept = User.objects.create_user(
+            username='web_student_nodept',
+            email='web_student_nodept@college.edu',
+            university_id='1BI22AI699',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=None,
+            must_change_password=False,
+        )
+        self.faculty_nodept = User.objects.create_user(
+            username='web_faculty_nodept',
+            email='web_faculty_nodept@college.edu',
+            university_id='FAC-WEB-ND',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=None,
+            must_change_password=False,
+        )
+        self.student_pwchange = User.objects.create_user(
+            username='web_student_pw',
+            email='web_student_pw@college.edu',
+            university_id='1BI22AI688',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept_aiml,
+            must_change_password=True,
+        )
+
+        self.tomorrow = timezone.localdate() + datetime.timedelta(days=1)
+        self.day_after = timezone.localdate() + datetime.timedelta(days=2)
+
+    def _create_res(
+        self,
+        *,
+        lab=None,
+        actor=None,
+        title='Lab Session',
+        purpose='Authorized lab booking',
+        reservation_date=None,
+        start_time=datetime.time(9, 0),
+        end_time=datetime.time(11, 0),
+        expected_attendees=15,
+    ):
+        return create_lab_reservation(
+            laboratory=lab or self.lab_a,
+            actor=actor or self.student_a,
+            title=title,
+            purpose=purpose,
+            reservation_date=reservation_date or self.tomorrow,
+            start_time=start_time,
+            end_time=end_time,
+            expected_attendees=expected_attendees,
+        )
+
+    def _assert_sidebar_active_for_url(self, html: str, expected_active_href: str, inactive_hrefs=()):
+        """Assert the given sidebar link carries `active` and inactive_hrefs do not."""
+        def _link_is_active(href: str) -> bool:
+            pattern = re.compile(
+                r'<a\s+class="([^"]*)"\s+href="' + re.escape(href) + r'"',
+            )
+            match = pattern.search(html)
+            self.assertIsNotNone(match, f"Sidebar link for {href} not found.")
+            return 'active' in match.group(1).split()
+
+        self.assertTrue(_link_is_active(expected_active_href), f"Expected {expected_active_href} to be active.")
+        for href in inactive_hrefs:
+            self.assertFalse(_link_is_active(href), f"Expected {href} NOT to be active.")
+
+    def test_sidebar_navigation_visibility_active_states_and_pwchange(self):
+        res_a = self._create_res(lab=self.lab_a, actor=self.student_a, title='Sidebar Active Check')
+        list_url = reverse('departments:reservation_list')
+        managed_labs_url = reverse('departments:managed_labs')
+
+        # All four roles see Lab Reservations link + existing workspace links
+        for user in (self.student_a, self.faculty, self.incharge_a, self.admin, self.superuser):
+            self.client.force_login(user)
+            resp = self.client.get(reverse('dashboard'), follow=True)
+            self.assertEqual(resp.status_code, 200)
+            html = resp.content.decode('utf-8')
+            self.assertIn(f'href="{list_url}"', html)
+            self.assertIn(f'href="{reverse("dashboard")}"', html)
+            self.assertIn(f'href="{reverse("inventory:resource_list")}"', html)
+
+        # Active state on reservation pages highlights Lab Reservations ONLY (never My/All Laboratories)
+        self.client.force_login(self.incharge_a)
+        for url in (
+            list_url,
+            reverse('departments:reservation_schedule'),
+            reverse('departments:reservation_detail', args=[res_a.pk]),
+            reverse('departments:reservation_approve', args=[res_a.pk]),
+            reverse('departments:reservation_reject', args=[res_a.pk]),
+            reverse('departments:reservation_cancel', args=[res_a.pk]),
+        ):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            self._assert_sidebar_active_for_url(
+                resp.content.decode('utf-8'),
+                list_url,
+                inactive_hrefs=(managed_labs_url,),
+            )
+
+        # Existing My Laboratories link still highlights properly on its own page
+        labs_resp = self.client.get(managed_labs_url)
+        self.assertEqual(labs_resp.status_code, 200)
+        self._assert_sidebar_active_for_url(
+            labs_resp.content.decode('utf-8'),
+            managed_labs_url,
+            inactive_hrefs=(list_url,),
+        )
+
+        # Admin sees All Laboratories inactive on reservation pages
+        self.client.force_login(self.admin)
+        admin_list_resp = self.client.get(list_url)
+        self.assertEqual(admin_list_resp.status_code, 200)
+        self._assert_sidebar_active_for_url(
+            admin_list_resp.content.decode('utf-8'),
+            list_url,
+            inactive_hrefs=(managed_labs_url,),
+        )
+
+        # Student sees Lab Reservations active on create page too
+        self.client.force_login(self.student_a)
+        create_resp = self.client.get(reverse('departments:reservation_create'))
+        self.assertEqual(create_resp.status_code, 200)
+        self._assert_sidebar_active_for_url(create_resp.content.decode('utf-8'), list_url)
+
+        # Forced-password-change user does not see restricted navigation
+        self.client.force_login(self.student_pwchange)
+        pw_resp = self.client.get(reverse('users:password_change'))
+        self.assertEqual(pw_resp.status_code, 200)
+        self.assertNotContains(pw_resp, 'Lab Reservations')
+        self.assertNotContains(pw_resp, f'href="{list_url}"')
+
+    def test_student_and_faculty_dashboards_scoped_links_and_counts(self):
+        self._create_res(
+            lab=self.lab_a,
+            actor=self.student_a,
+            title='Student A Own Slot',
+            start_time=datetime.time(9, 0),
+            end_time=datetime.time(11, 0),
+        )
+        self._create_res(
+            lab=self.lab_a,
+            actor=self.student_b,
+            title='Student B Private Slot',
+            start_time=datetime.time(11, 0),
+            end_time=datetime.time(13, 0),
+        )
+        self._create_res(
+            lab=self.lab_b,
+            actor=self.faculty,
+            title='Faculty Own Slot',
+            start_time=datetime.time(10, 0),
+            end_time=datetime.time(12, 0),
+        )
+        self._create_res(
+            lab=self.lab_b,
+            actor=self.faculty_hod,
+            title='HOD Own Slot',
+            start_time=datetime.time(14, 0),
+            end_time=datetime.time(16, 0),
+        )
+
+        # Student A dashboard: own count/list only + working links
+        self.client.force_login(self.student_a)
+        s_resp = self.client.get(reverse('core:student_dashboard'))
+        self.assertEqual(s_resp.status_code, 200)
+        self.assertEqual(s_resp.context['reservations_count'], 1)
+        self.assertEqual(len(s_resp.context['recent_reservations']), 1)
+        self.assertContains(s_resp, 'Request a Lab')
+        self.assertContains(s_resp, 'View My Reservations')
+        self.assertContains(s_resp, reverse('departments:reservation_create'))
+        self.assertContains(s_resp, reverse('departments:reservation_list'))
+        self.assertNotContains(s_resp, 'Student B Private Slot')
+        self.assertNotContains(s_resp, self.student_b.university_id)
+        self.assertNotContains(s_resp, self.student_b.email)
+        self.assertEqual(self.client.get(reverse('departments:reservation_create')).status_code, 200)
+        self.assertEqual(self.client.get(reverse('departments:reservation_list')).status_code, 200)
+
+        # Faculty dashboard: own count only + working links
+        self.client.force_login(self.faculty)
+        f_resp = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(f_resp.status_code, 200)
+        self.assertEqual(f_resp.context['my_reservations_count'], 1)
+        self.assertContains(f_resp, 'Request a Lab')
+        self.assertContains(f_resp, 'My Lab Reservations')
+        self.assertContains(f_resp, 'View Lab Schedule')
+        self.assertContains(f_resp, reverse('departments:reservation_create'))
+        self.assertContains(f_resp, reverse('departments:reservation_list'))
+        self.assertContains(f_resp, reverse('departments:reservation_schedule'))
+        self.assertNotContains(f_resp, 'HOD Own Slot')
+        self.assertNotContains(f_resp, self.student_a.university_id)
+        self.assertNotContains(f_resp, self.student_a.email)
+        self.assertEqual(self.client.get(reverse('departments:reservation_schedule')).status_code, 200)
+
+    def test_lab_incharge_and_admin_dashboards_counts_links_and_privacy(self):
+        # Admin dashboard with ZERO pending reservations
+        self.client.force_login(self.admin)
+        admin_zero = self.client.get(reverse('core:admin_dashboard'))
+        self.assertEqual(admin_zero.status_code, 200)
+        self.assertEqual(admin_zero.context['pending_reservations_count'], 0)
+        self.assertContains(admin_zero, 'Lab Reservations')
+        self.assertContains(admin_zero, 'View Pending')
+        self.assertContains(admin_zero, reverse('departments:reservation_list'))
+        self.assertContains(admin_zero, f"{reverse('departments:reservation_list')}?status=PENDING")
+
+        # One pending reservation in Lab A
+        res_a = self._create_res(
+            lab=self.lab_a,
+            actor=self.student_a,
+            title='Lab A Pending One',
+            start_time=datetime.time(9, 0),
+            end_time=datetime.time(11, 0),
+        )
+        admin_one = self.client.get(reverse('core:admin_dashboard'))
+        self.assertEqual(admin_one.context['pending_reservations_count'], 1)
+
+        # Second pending in Lab B + one approved (should NOT count) + one cancelled (should NOT count)
+        self._create_res(
+            lab=self.lab_b,
+            actor=self.student_b,
+            title='Lab B Pending Two',
+            start_time=datetime.time(9, 0),
+            end_time=datetime.time(11, 0),
+        )
+        res_approved = self._create_res(
+            lab=self.lab_a,
+            actor=self.faculty,
+            title='Lab A Already Approved',
+            start_time=datetime.time(11, 0),
+            end_time=datetime.time(13, 0),
+        )
+        approve_lab_reservation(reservation=res_approved, actor=self.incharge_a)
+        res_cancelled = self._create_res(
+            lab=self.lab_a,
+            actor=self.student_a,
+            title='Lab A Cancelled',
+            start_time=datetime.time(14, 0),
+            end_time=datetime.time(16, 0),
+        )
+        cancel_lab_reservation(reservation=res_cancelled, actor=self.student_a)
+
+        admin_multi = self.client.get(reverse('core:admin_dashboard'))
+        self.assertEqual(admin_multi.context['pending_reservations_count'], 2)
+        self.assertEqual(
+            self.client.get(f"{reverse('departments:reservation_list')}?status=PENDING").status_code,
+            200,
+        )
+
+        # Lab In-Charge A sees ONLY Lab A pending (1), safe display name, NO requester USN/email
+        self.client.force_login(self.incharge_a)
+        lic_resp = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(lic_resp.status_code, 200)
+        self.assertEqual(lic_resp.context['pending_reservations_count'], 1)
+        self.assertContains(lic_resp, 'Manage Reservations')
+        self.assertContains(lic_resp, 'Lab A Pending One')
+        self.assertContains(lic_resp, 'Aarav Mehta')
+        self.assertNotContains(lic_resp, 'Lab B Pending Two')
+        self.assertNotContains(lic_resp, self.student_a.university_id)
+        self.assertNotContains(lic_resp, self.student_a.email)
+        self.assertContains(lic_resp, reverse('departments:reservation_detail', args=[res_a.pk]))
+        self.assertEqual(
+            self.client.get(f"{reverse('departments:reservation_list')}?status=PENDING").status_code,
+            200,
+        )
+
+    def test_permissions_idor_hod_isolation_and_audit_privacy(self):
+        res_a = self._create_res(
+            lab=self.lab_a,
+            actor=self.student_a,
+            title='Secret Student A Title',
+            purpose='Private student purpose',
+        )
+        res_b = self._create_res(
+            lab=self.lab_b,
+            actor=self.student_b,
+            title='Lab B Private Title',
+            purpose='Private Lab B purpose',
+        )
+
+        # Anonymous redirects to login for all 7 reservation routes
+        self.client.logout()
+        for url in (
+            reverse('departments:reservation_list'),
+            reverse('departments:reservation_create'),
+            reverse('departments:reservation_schedule'),
+            reverse('departments:reservation_detail', args=[res_a.pk]),
+            reverse('departments:reservation_approve', args=[res_a.pk]),
+            reverse('departments:reservation_reject', args=[res_a.pk]),
+            reverse('departments:reservation_cancel', args=[res_a.pk]),
+        ):
+            self.assertEqual(self.client.get(url).status_code, 302)
+
+        # Student B cannot view or cancel Student A's reservation (404), cannot approve/reject (403)
+        self.client.force_login(self.student_b)
+        self.assertEqual(
+            self.client.get(reverse('departments:reservation_detail', args=[res_a.pk])).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(reverse('departments:reservation_cancel', args=[res_a.pk])).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(reverse('departments:reservation_cancel', args=[res_a.pk])).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(reverse('departments:reservation_approve', args=[res_a.pk])).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(reverse('departments:reservation_reject', args=[res_a.pk])).status_code,
+            403,
+        )
+
+        # List search cannot leak another user's reservation or probe email/USN
+        leak_resp = self.client.get(
+            reverse('departments:reservation_list'),
+            {'q': 'Secret Student A'},
+        )
+        self.assertEqual(leak_resp.status_code, 200)
+        self.assertNotContains(leak_resp, 'Secret Student A Title')
+
+        # Faculty and HOD get NO extra access (404 on others' detail/cancel, 403 on approve/reject)
+        for fac in (self.faculty, self.faculty_hod):
+            self.client.force_login(fac)
+            self.assertEqual(
+                self.client.get(reverse('departments:reservation_detail', args=[res_a.pk])).status_code,
+                404,
+            )
+            self.assertEqual(
+                self.client.post(reverse('departments:reservation_cancel', args=[res_a.pk])).status_code,
+                404,
+            )
+            self.assertEqual(
+                self.client.get(reverse('departments:reservation_approve', args=[res_a.pk])).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(reverse('departments:reservation_approve', args=[res_a.pk])).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(reverse('departments:reservation_reject', args=[res_a.pk])).status_code,
+                403,
+            )
+
+        # Managers and superuser cannot access requester creation endpoint (403)
+        for non_requester in (self.incharge_a, self.admin, self.superuser):
+            self.client.force_login(non_requester)
+            self.assertEqual(
+                self.client.get(reverse('departments:reservation_create')).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(reverse('departments:reservation_create'), {}).status_code,
+                403,
+            )
+
+        # Lab In-Charge A cannot access Lab B reservation (404 across detail & all decision routes)
+        self.client.force_login(self.incharge_a)
+        self.assertEqual(
+            self.client.get(reverse('departments:reservation_detail', args=[res_b.pk])).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(reverse('departments:reservation_detail', args=[res_b.pk])).status_code,
+            405,
+        )
+        for name in (
+            'departments:reservation_approve',
+            'departments:reservation_reject',
+            'departments:reservation_cancel',
+        ):
+            self.assertEqual(self.client.get(reverse(name, args=[res_b.pk])).status_code, 404)
+            self.assertEqual(self.client.post(reverse(name, args=[res_b.pk])).status_code, 404)
+
+        # Search by requester USN or email returns zero matches even for managers
+        usn_search = self.client.get(
+            reverse('departments:reservation_list'),
+            {'q': self.student_a.university_id},
+        )
+        self.assertEqual(usn_search.status_code, 200)
+        self.assertNotContains(usn_search, 'Secret Student A Title')
+        email_search = self.client.get(
+            reverse('departments:reservation_list'),
+            {'q': self.student_a.email},
+        )
+        self.assertEqual(email_search.status_code, 200)
+        self.assertNotContains(email_search, 'Secret Student A Title')
+
+        # Detail audit privacy: student & faculty NEVER receive audit history
+        self.client.force_login(self.student_a)
+        own_detail = self.client.get(reverse('departments:reservation_detail', args=[res_a.pk]))
+        self.assertEqual(own_detail.status_code, 200)
+        self.assertNotIn('recent_audit_entries', own_detail.context)
+        self.assertNotContains(own_detail, 'Recent Audit History')
+
+        fac_res = self._create_res(
+            lab=self.lab_b,
+            actor=self.faculty_hod,
+            title='HOD Own Detail',
+            start_time=datetime.time(14, 0),
+            end_time=datetime.time(16, 0),
+        )
+        self.client.force_login(self.faculty_hod)
+        hod_detail = self.client.get(reverse('departments:reservation_detail', args=[fac_res.pk]))
+        self.assertEqual(hod_detail.status_code, 200)
+        self.assertNotIn('recent_audit_entries', hod_detail.context)
+        self.assertNotContains(hod_detail, 'Recent Audit History')
+
+        # Lab In-Charge A sees audit history with safe actor display name (no requester USN/email)
+        self.client.force_login(self.incharge_a)
+        mgr_detail = self.client.get(reverse('departments:reservation_detail', args=[res_a.pk]))
+        self.assertEqual(mgr_detail.status_code, 200)
+        self.assertIn('recent_audit_entries', mgr_detail.context)
+        self.assertContains(mgr_detail, 'Recent Audit History')
+        self.assertEqual(mgr_detail.context['recent_audit_entries'][0]['actor_display'], 'Aarav Mehta')
+        self.assertNotContains(mgr_detail, self.student_a.university_id)
+        self.assertNotContains(mgr_detail, self.student_a.email)
+
+    def test_schedule_scoping_privacy_and_invalid_filters(self):
+        self._create_res(
+            lab=self.lab_a,
+            actor=self.student_a,
+            title='Own Visible Slot',
+            purpose='Own private purpose',
+            start_time=datetime.time(9, 0),
+            end_time=datetime.time(11, 0),
+        )
+        self._create_res(
+            lab=self.lab_a,
+            actor=self.student_b,
+            title='Other Student Secret Title',
+            purpose='Other student confidential purpose',
+            start_time=datetime.time(11, 0),
+            end_time=datetime.time(13, 0),
+        )
+        cancelled_res = self._create_res(
+            lab=self.lab_a,
+            actor=self.student_b,
+            title='Cancelled Secret Title',
+            purpose='Should stay hidden from students',
+            start_time=datetime.time(14, 0),
+            end_time=datetime.time(16, 0),
+        )
+        cancel_lab_reservation(
+            reservation=cancelled_res,
+            actor=self.student_b,
+            decision_notes='Private cancel note',
+        )
+
+        schedule_url = reverse('departments:reservation_schedule')
+
+        # Student A & HOD Faculty get redacted entries and cannot view inactive/cancelled slots
+        for viewer, expects_own in ((self.student_a, True), (self.faculty_hod, False)):
+            self.client.force_login(viewer)
+            resp = self.client.get(
+                schedule_url,
+                {
+                    'laboratory': str(self.lab_a.pk),
+                    'date': self.tomorrow.isoformat(),
+                    'include_inactive': '1',
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            self.assertTemplateUsed(resp, 'departments/reservation_schedule.html')
+            self.assertFalse(resp.context['is_schedule_manager'])
+            entries = resp.context['schedule_entries']
+            self.assertEqual(len(entries), 2)  # Cancelled slot excluded despite include_inactive=1
+            for entry in entries:
+                for forbidden_key in (
+                    'title',
+                    'purpose',
+                    'decision_notes',
+                    'expected_attendees',
+                    'requester_display',
+                    'approver_display',
+                ):
+                    self.assertNotIn(forbidden_key, entry)
+            self.assertNotContains(resp, 'Other Student Secret Title')
+            self.assertNotContains(resp, 'Other student confidential purpose')
+            self.assertNotContains(resp, 'Cancelled Secret Title')
+            self.assertNotContains(resp, 'Private cancel note')
+            self.assertNotContains(resp, 'Diya Nair')
+            self.assertNotContains(resp, self.student_b.university_id)
+            self.assertNotContains(resp, self.student_b.email)
+            if expects_own:
+                self.assertContains(resp, 'Your Request')
+            else:
+                self.assertNotContains(resp, 'Your Request')
+                self.assertNotContains(resp, 'Own Visible Slot')
+
+        # Student cannot access other department lab or inactive lab via ?laboratory=
+        self.client.force_login(self.student_a)
+        for blocked_lab in (self.lab_other_dept, self.lab_inactive):
+            blocked_resp = self.client.get(
+                schedule_url,
+                {'laboratory': str(blocked_lab.pk), 'date': self.tomorrow.isoformat()},
+            )
+            self.assertEqual(blocked_resp.status_code, 200)
+            self.assertTrue(blocked_resp.context['invalid_laboratory'])
+            self.assertEqual(blocked_resp.context['schedule_entries'], [])
+
+        # Malformed UUID and date return HTTP 200 gracefully without 500
+        bad_lab_resp = self.client.get(schedule_url, {'laboratory': 'not-a-uuid'})
+        self.assertEqual(bad_lab_resp.status_code, 200)
+        self.assertTrue(bad_lab_resp.context['invalid_laboratory'])
+        bad_date_resp = self.client.get(
+            schedule_url,
+            {'laboratory': str(self.lab_a.pk), 'date': 'not-a-date'},
+        )
+        self.assertEqual(bad_date_resp.status_code, 200)
+        self.assertTrue(bad_date_resp.context['invalid_date'])
+
+        # Lab In-Charge A cannot view Lab B schedule, but sees operational fields + include_inactive on Lab A
+        self.client.force_login(self.incharge_a)
+        cross_lab_sched = self.client.get(
+            schedule_url,
+            {'laboratory': str(self.lab_b.pk), 'date': self.tomorrow.isoformat()},
+        )
+        self.assertEqual(cross_lab_sched.status_code, 200)
+        self.assertTrue(cross_lab_sched.context['invalid_laboratory'])
+        self.assertEqual(cross_lab_sched.context['schedule_entries'], [])
+
+        mgr_sched = self.client.get(
+            schedule_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'date': self.tomorrow.isoformat(),
+                'include_inactive': '1',
+            },
+        )
+        self.assertEqual(mgr_sched.status_code, 200)
+        self.assertTrue(mgr_sched.context['is_schedule_manager'])
+        self.assertEqual(len(mgr_sched.context['schedule_entries']), 3)
+        self.assertContains(mgr_sched, 'Other Student Secret Title')
+        self.assertContains(mgr_sched, 'Diya Nair')
+        self.assertNotContains(mgr_sched, self.student_b.university_id)
+        self.assertNotContains(mgr_sched, self.student_b.email)
+
+        # No-department student/faculty get no available labs and cannot create via forged POST
+        for nodept_user in (self.student_nodept, self.faculty_nodept):
+            self.client.force_login(nodept_user)
+            nd_list = self.client.get(reverse('departments:reservation_list'))
+            self.assertEqual(nd_list.status_code, 200)
+            self.assertEqual(list(nd_list.context['available_labs']), [])
+            self.assertFalse(nd_list.context['can_create_reservation'])
+
+            nd_create = self.client.get(reverse('departments:reservation_create'))
+            self.assertEqual(nd_create.status_code, 200)
+            self.assertFalse(nd_create.context['has_available_labs'])
+
+            nd_sched = self.client.get(schedule_url)
+            self.assertEqual(nd_sched.status_code, 200)
+            self.assertEqual(nd_sched.context['available_labs'], [])
+
+            forged = self.client.post(
+                reverse('departments:reservation_create'),
+                {
+                    'laboratory': str(self.lab_a.pk),
+                    'title': 'Forged NoDept',
+                    'purpose': 'Should be rejected',
+                    'reservation_date': self.tomorrow.isoformat(),
+                    'start_time': '16:00',
+                    'end_time': '17:00',
+                    'expected_attendees': '5',
+                },
+            )
+            self.assertEqual(forged.status_code, 200)
+            self.assertFalse(LabReservation.objects.filter(title='Forged NoDept').exists())
+
+    def test_create_approve_reject_cancel_workflows_validation_and_csrf(self):
+        create_url = reverse('departments:reservation_create')
+        list_url = reverse('departments:reservation_list')
+
+        # Student A empty list renders cleanly
+        self.client.force_login(self.student_a)
+        empty_list = self.client.get(list_url)
+        self.assertEqual(empty_list.status_code, 200)
+        self.assertTemplateUsed(empty_list, 'departments/reservation_list.html')
+        self.assertContains(empty_list, 'No lab reservations found matching your scope and filters.')
+
+        # Create form preselection honors permitted lab and ignores unauthorized/malformed lab
+        pre_ok = self.client.get(create_url, {'laboratory': str(self.lab_a.pk)})
+        self.assertEqual(pre_ok.status_code, 200)
+        self.assertTemplateUsed(pre_ok, 'departments/reservation_create_form.html')
+        self.assertEqual(pre_ok.context['form'].initial.get('laboratory'), self.lab_a)
+        self.assertContains(pre_ok, 'csrfmiddlewaretoken')
+
+        pre_bad = self.client.get(create_url, {'laboratory': str(self.lab_other_dept.pk)})
+        self.assertEqual(pre_bad.status_code, 200)
+        self.assertNotIn('laboratory', pre_bad.context['form'].initial)
+
+        # Validation failures (blank fields, past date, overlap, other-dept lab) do not create records
+        yesterday = timezone.localdate() - datetime.timedelta(days=1)
+        audit_before = AuditLog.objects.count()
+        invalid_resp = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'title': '   ',
+                'purpose': 'Valid purpose',
+                'reservation_date': yesterday.isoformat(),
+                'start_time': '11:00',
+                'end_time': '10:00',
+                'expected_attendees': '999',
+            },
+        )
+        self.assertEqual(invalid_resp.status_code, 200)
+        self.assertIn('title', invalid_resp.context['form'].errors)
+        self.assertEqual(LabReservation.objects.count(), 0)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        past_resp = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'title': 'Past Date Try',
+                'purpose': 'Should fail service validation',
+                'reservation_date': yesterday.isoformat(),
+                'start_time': '10:00',
+                'end_time': '11:00',
+                'expected_attendees': '10',
+            },
+        )
+        self.assertEqual(past_resp.status_code, 200)
+        self.assertIn('reservation_date', past_resp.context['form'].errors)
+
+        # Valid create workflow
+        ok_create = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'title': 'AI Workshop',
+                'purpose': 'Student technical workshop',
+                'reservation_date': self.day_after.isoformat(),
+                'start_time': '09:00',
+                'end_time': '11:00',
+                'expected_attendees': '25',
+            },
+        )
+        self.assertRedirects(ok_create, list_url)
+        res = LabReservation.objects.get(title='AI Workshop')
+        self.assertEqual(res.status, LabReservation.ReservationStatus.PENDING)
+
+        # Overlapping create surfaces non-field error cleanly
+        overlap_resp = self.client.post(
+            create_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'title': 'Overlapping Workshop',
+                'purpose': 'Should conflict',
+                'reservation_date': self.day_after.isoformat(),
+                'start_time': '10:00',
+                'end_time': '12:00',
+                'expected_attendees': '10',
+            },
+        )
+        self.assertEqual(overlap_resp.status_code, 200)
+        self.assertTrue(overlap_resp.context['form'].non_field_errors())
+        self.assertFalse(LabReservation.objects.filter(title='Overlapping Workshop').exists())
+
+        # GET confirmation pages render all templates and do NOT mutate state
+        self.client.force_login(self.incharge_a)
+        approve_url = reverse('departments:reservation_approve', args=[res.pk])
+        reject_url = reverse('departments:reservation_reject', args=[res.pk])
+        cancel_url = reverse('departments:reservation_cancel', args=[res.pk])
+        detail_url = reverse('departments:reservation_detail', args=[res.pk])
+
+        approve_get = self.client.get(approve_url)
+        self.assertEqual(approve_get.status_code, 200)
+        self.assertTemplateUsed(approve_get, 'departments/reservation_approve_confirm.html')
+        reject_get = self.client.get(reject_url)
+        self.assertEqual(reject_get.status_code, 200)
+        self.assertTemplateUsed(reject_get, 'departments/reservation_reject_confirm.html')
+        cancel_get = self.client.get(cancel_url)
+        self.assertEqual(cancel_get.status_code, 200)
+        self.assertTemplateUsed(cancel_get, 'departments/reservation_cancel_confirm.html')
+        res.refresh_from_db()
+        self.assertEqual(res.status, LabReservation.ReservationStatus.PENDING)
+
+        # Approve POST succeeds and updates decision_notes
+        approve_post = self.client.post(approve_url, {'decision_notes': 'Approved for workshop'})
+        self.assertRedirects(approve_post, detail_url)
+        res.refresh_from_db()
+        self.assertEqual(res.status, LabReservation.ReservationStatus.APPROVED)
+        self.assertEqual(res.decision_notes, 'Approved for workshop')
+
+        # Repeating approve fails cleanly with error message and keeps APPROVED
+        repeat_approve = self.client.post(approve_url, {'decision_notes': 'Again'})
+        self.assertEqual(repeat_approve.status_code, 200)
+        self.assertTrue(repeat_approve.context['form'].non_field_errors())
+        res.refresh_from_db()
+        self.assertEqual(res.status, LabReservation.ReservationStatus.APPROVED)
+
+        # Student cannot cancel their own APPROVED reservation
+        self.client.force_login(self.student_a)
+        student_cancel_approved = self.client.post(cancel_url, {'decision_notes': 'Changed mind'})
+        self.assertEqual(student_cancel_approved.status_code, 200)
+        self.assertTrue(student_cancel_approved.context['form'].non_field_errors())
+        res.refresh_from_db()
+        self.assertEqual(res.status, LabReservation.ReservationStatus.APPROVED)
+
+        # Manager can cancel APPROVED reservation
+        self.client.force_login(self.incharge_a)
+        mgr_cancel = self.client.post(cancel_url, {'decision_notes': 'Lab maintenance'})
+        self.assertRedirects(mgr_cancel, detail_url)
+        res.refresh_from_db()
+        self.assertEqual(res.status, LabReservation.ReservationStatus.CANCELLED)
+
+        # Reject workflow on a second reservation (and student can cancel own PENDING)
+        res_reject = self._create_res(
+            lab=self.lab_a,
+            actor=self.student_a,
+            title='To Reject',
+            reservation_date=self.day_after,
+            start_time=datetime.time(13, 0),
+            end_time=datetime.time(14, 0),
+        )
+        reject_post = self.client.post(
+            reverse('departments:reservation_reject', args=[res_reject.pk]),
+            {'decision_notes': 'Slot reserved for exam'},
+        )
+        self.assertRedirects(reject_post, reverse('departments:reservation_detail', args=[res_reject.pk]))
+        res_reject.refresh_from_db()
+        self.assertEqual(res_reject.status, LabReservation.ReservationStatus.REJECTED)
+
+        # Student can cancel their own PENDING reservation
+        res_student_cancel = self._create_res(
+            lab=self.lab_a,
+            actor=self.student_a,
+            title='Student Pending Cancellation',
+            reservation_date=self.day_after,
+            start_time=datetime.time(15, 0),
+            end_time=datetime.time(16, 0),
+        )
+        self.client.force_login(self.student_a)
+        student_cancel_post = self.client.post(
+            reverse('departments:reservation_cancel', args=[res_student_cancel.pk]),
+            {'decision_notes': 'Student no longer needs the slot'},
+        )
+        self.assertRedirects(
+            student_cancel_post,
+            reverse('departments:reservation_detail', args=[res_student_cancel.pk]),
+        )
+        res_student_cancel.refresh_from_db()
+        self.assertEqual(res_student_cancel.status, LabReservation.ReservationStatus.CANCELLED)
+        self.assertEqual(res_student_cancel.decision_notes, 'Student no longer needs the slot')
+
+        # CSRF enforcement rejects tokenless POST across create/approve/reject/cancel
+        csrf_client = Client(enforce_csrf_checks=True)
+        csrf_client.force_login(self.student_a)
+        self.assertEqual(csrf_client.post(create_url, {}).status_code, 403)
+        self.assertEqual(csrf_client.post(cancel_url, {}).status_code, 403)
+        csrf_client.force_login(self.incharge_a)
+        self.assertEqual(csrf_client.post(approve_url, {}).status_code, 403)
+        self.assertEqual(csrf_client.post(reject_url, {}).status_code, 403)

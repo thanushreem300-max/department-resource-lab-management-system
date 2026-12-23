@@ -1,0 +1,214 @@
+{% extends 'base.html' %}
+
+{% block title %}Lab Day Schedule | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb small mb-0">
+        <li class="breadcrumb-item"><a href="{% url 'dashboard' %}" class="text-decoration-none">Dashboard</a></li>
+        <li class="breadcrumb-item"><a href="{% url 'departments:reservation_list' %}" class="text-decoration-none">Lab Reservations</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Day Schedule</li>
+    </ol>
+</nav>
+
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Laboratory Day Schedule</h2>
+        <p class="text-muted small mb-0">
+            {% if is_schedule_manager %}
+                Operational daily booking view for your authorized laboratories.
+            {% else %}
+                Check occupied laboratory time slots. Other users' request details remain hidden for privacy.
+            {% endif %}
+        </p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        {% if can_create_reservation and selected_laboratory %}
+            <a href="{% url 'departments:reservation_create' %}?laboratory={{ selected_laboratory.pk|urlencode }}&amp;date={{ selected_date|date:'Y-m-d'|urlencode }}" class="btn btn-sm drlms-btn-navy fw-semibold">
+                <i class="bi bi-plus-circle me-1"></i>Request This Lab
+            </a>
+        {% elif can_create_reservation %}
+            <a href="{% url 'departments:reservation_create' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+                <i class="bi bi-plus-circle me-1"></i>Request Reservation
+            </a>
+        {% endif %}
+        <a href="{% url 'departments:reservation_list' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-arrow-left me-1"></i>Back to Reservations
+        </a>
+    </div>
+</div>
+
+{% if not is_schedule_manager and not has_department %}
+    <div class="alert alert-warning border small mb-4" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>
+        Your account is not assigned to a department, so no laboratory schedules are available. Please contact the administrator.
+    </div>
+{% elif not available_labs %}
+    <div class="alert alert-info border small mb-4" role="alert">
+        <i class="bi bi-info-circle me-1"></i>
+        No laboratories are currently available in your scope.
+    </div>
+{% endif %}
+
+{% if available_labs %}
+    <div class="drlms-card p-3 mb-4">
+        <form method="get" class="row g-2 align-items-end">
+            <div class="col-md-5">
+                <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
+                <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
+                    {% for lab in available_labs %}
+                        <option value="{{ lab.pk }}" {% if selected_laboratory_id == lab.pk|stringformat:"s" %}selected{% endif %}>
+                            {{ lab.name }} ({{ lab.code }}, Room {{ lab.room_number }}){% if not lab.is_active %} — Inactive{% endif %}
+                        </option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-md-3">
+                <label for="id_date" class="form-label small fw-semibold text-muted">Date</label>
+                <input id="id_date" type="date" name="date" value="{{ selected_date|date:'Y-m-d' }}" class="form-control form-control-sm">
+            </div>
+            {% if is_schedule_manager %}
+                <div class="col-md-2">
+                    <div class="form-check mt-3 pt-1">
+                        <input id="id_include_inactive" type="checkbox" name="include_inactive" value="1" class="form-check-input" {% if include_inactive %}checked{% endif %}>
+                        <label for="id_include_inactive" class="form-check-label small text-muted">Include rejected/cancelled</label>
+                    </div>
+                </div>
+            {% endif %}
+            <div class="col-md-{% if is_schedule_manager %}2{% else %}4{% endif %} d-flex justify-content-md-end gap-2">
+                <button type="submit" class="btn btn-sm drlms-btn-navy fw-semibold px-3">
+                    <i class="bi bi-calendar3 me-1"></i>View Day
+                </button>
+            </div>
+        </form>
+    </div>
+{% endif %}
+
+{% if invalid_laboratory %}
+    <div class="alert alert-warning border small mb-4" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>
+        The selected laboratory is invalid or outside your permitted scope. Please select an available laboratory above.
+    </div>
+{% endif %}
+
+{% if invalid_date %}
+    <div class="alert alert-warning border small mb-4" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>
+        The requested date was invalid. Please select a valid date using the date picker.
+    </div>
+{% endif %}
+
+{% if selected_laboratory and not invalid_laboratory and not invalid_date %}
+    <div class="drlms-card">
+        <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div>
+                <h6 class="fw-bold text-navy mb-0">
+                    <i class="bi bi-clock me-2 text-cyan-dark"></i>{{ selected_laboratory.name }} ({{ selected_laboratory.code }})
+                </h6>
+                <small class="text-muted">
+                    Room {{ selected_laboratory.room_number }} &bull; {{ selected_date|date:"l, d M Y" }}
+                    &bull; Capacity: {{ selected_laboratory.seating_capacity }}
+                    {% if not selected_laboratory.is_active %}&bull; <span class="text-danger fw-semibold">Inactive</span>{% endif %}
+                </small>
+            </div>
+            <span class="badge drlms-navy-badge">{{ schedule_entries|length }} slot{{ schedule_entries|length|pluralize }}</span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th>Time Slot</th>
+                        {% if is_schedule_manager %}
+                            <th>Title &amp; Purpose</th>
+                            <th>Attendees</th>
+                            <th>Requester</th>
+                            <th>Status</th>
+                            <th>Approver / Remarks</th>
+                            <th class="text-end">Actions</th>
+                        {% else %}
+                            <th>Availability</th>
+                            <th>Status</th>
+                            <th class="text-end">Details</th>
+                        {% endif %}
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entry in schedule_entries %}
+                        <tr>
+                            <td class="small fw-semibold text-navy text-nowrap">
+                                {{ entry.start_time|time:"H:i" }} – {{ entry.end_time|time:"H:i" }}
+                            </td>
+                            {% if is_schedule_manager %}
+                                <td class="small">
+                                    <div class="fw-semibold text-navy">{{ entry.title }}</div>
+                                    <div class="text-muted">{{ entry.purpose|truncatechars:100 }}</div>
+                                </td>
+                                <td class="small">{{ entry.expected_attendees }}</td>
+                                <td class="small fw-semibold text-navy">{{ entry.requester_display }}</td>
+                                <td>
+                                    {% if entry.status == 'APPROVED' %}
+                                        <span class="badge bg-success badge-status">{{ entry.status_display }}</span>
+                                    {% elif entry.status == 'PENDING' %}
+                                        <span class="badge bg-warning text-dark badge-status">{{ entry.status_display }}</span>
+                                    {% elif entry.status == 'REJECTED' %}
+                                        <span class="badge bg-danger badge-status">{{ entry.status_display }}</span>
+                                    {% else %}
+                                        <span class="badge bg-secondary badge-status">{{ entry.status_display }}</span>
+                                    {% endif %}
+                                </td>
+                                <td class="small text-muted">
+                                    {% if entry.approver_display %}
+                                        <div class="fw-semibold text-navy">{{ entry.approver_display }}</div>
+                                    {% endif %}
+                                    {% if entry.decision_notes %}
+                                        <div>{{ entry.decision_notes|truncatechars:80 }}</div>
+                                    {% elif not entry.approver_display %}
+                                        —
+                                    {% endif %}
+                                </td>
+                                <td class="text-end text-nowrap">
+                                    <a href="{% url 'departments:reservation_detail' entry.id %}" class="btn btn-sm btn-outline-secondary">
+                                        View
+                                    </a>
+                                </td>
+                            {% else %}
+                                <td class="small">
+                                    {% if entry.is_own %}
+                                        <span class="badge drlms-cyan-badge">{{ entry.slot_label }}</span>
+                                    {% else %}
+                                        <span class="text-muted fw-semibold">{{ entry.slot_label }}</span>
+                                    {% endif %}
+                                </td>
+                                <td>
+                                    {% if entry.status == 'APPROVED' %}
+                                        <span class="badge bg-success badge-status">{{ entry.status_display }}</span>
+                                    {% elif entry.status == 'PENDING' %}
+                                        <span class="badge bg-warning text-dark badge-status">{{ entry.status_display }}</span>
+                                    {% else %}
+                                        <span class="badge bg-secondary badge-status">{{ entry.status_display }}</span>
+                                    {% endif %}
+                                </td>
+                                <td class="text-end text-nowrap">
+                                    {% if entry.can_open_detail and entry.id %}
+                                        <a href="{% url 'departments:reservation_detail' entry.id %}" class="btn btn-sm btn-outline-secondary">
+                                            View
+                                        </a>
+                                    {% else %}
+                                        <span class="small text-muted">—</span>
+                                    {% endif %}
+                                </td>
+                            {% endif %}
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="{% if is_schedule_manager %}7{% else %}4{% endif %}" class="text-center text-muted py-4 small">
+                                <i class="bi bi-check2-circle me-1"></i>No {% if include_inactive %}reservations{% else %}active bookings{% endif %} recorded for this laboratory on {{ selected_date|date:"d M Y" }}.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+{% endif %}
+{% endblock %}

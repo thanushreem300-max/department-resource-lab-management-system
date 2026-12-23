@@ -1,0 +1,258 @@
+{% extends 'base.html' %}
+
+{% block title %}Lab Reservations | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb small mb-0">
+        <li class="breadcrumb-item"><a href="{% url 'dashboard' %}" class="text-decoration-none">Dashboard</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Lab Reservations</li>
+    </ol>
+</nav>
+
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Lab Reservations</h2>
+        <p class="text-muted small mb-0">
+            {% if user.is_admin_or_hod or user.is_superuser %}
+                Review and manage whole-laboratory reservation requests across all laboratories.
+            {% elif is_reservation_manager %}
+                Review and manage whole-laboratory reservation requests for your assigned laboratories.
+            {% else %}
+                Track your submitted whole-laboratory reservation requests and check department lab schedules.
+            {% endif %}
+        </p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{% url 'departments:reservation_schedule' %}{% if selected_laboratory %}?laboratory={{ selected_laboratory|urlencode }}{% endif %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-calendar3 me-1"></i>Day Schedule
+        </a>
+        {% if can_create_reservation %}
+            <a href="{% url 'departments:reservation_create' %}{% if selected_laboratory %}?laboratory={{ selected_laboratory|urlencode }}{% endif %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+                <i class="bi bi-plus-circle me-1"></i>Request Reservation
+            </a>
+        {% endif %}
+    </div>
+</div>
+
+{% if not is_reservation_manager and not has_department %}
+    <div class="alert alert-warning border small mb-4" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>
+        Your account is not currently assigned to a department, so no laboratories are available for new reservation requests or schedule lookups. Please contact the administrator.
+    </div>
+{% endif %}
+
+<!-- Summary Cards (role-scoped totals) -->
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Total</span>
+                <i class="bi bi-calendar-check text-cyan-dark fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_reservations }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Pending</span>
+                <i class="bi bi-hourglass-split text-warning fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ pending_reservations }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Approved</span>
+                <i class="bi bi-check-circle text-success fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ approved_reservations }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-6 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Rejected</span>
+                <i class="bi bi-x-circle text-danger fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ rejected_reservations }}</div>
+        </div>
+    </div>
+    <div class="col-12 col-md-6 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Cancelled</span>
+                <i class="bi bi-slash-circle text-secondary fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ cancelled_reservations }}</div>
+        </div>
+    </div>
+</div>
+
+<!-- Search & Filters -->
+<div class="drlms-card p-3 mb-4">
+    <form method="get" class="row g-2 align-items-end">
+        <div class="col-md-4">
+            <label for="id_q" class="form-label small fw-semibold text-muted">Search</label>
+            <input
+                id="id_q"
+                type="text"
+                name="q"
+                value="{{ search_query }}"
+                class="form-control form-control-sm"
+                placeholder="{% if is_reservation_manager %}Title, purpose, lab, or requester name...{% else %}Title, purpose, or laboratory...{% endif %}"
+            >
+        </div>
+        <div class="col-md-3">
+            <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
+            <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
+                <option value="">All Laboratories</option>
+                {% for lab in available_labs %}
+                    <option value="{{ lab.pk }}" {% if selected_laboratory == lab.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ lab.code }} (Room {{ lab.room_number }})
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label for="id_status" class="form-label small fw-semibold text-muted">Status</label>
+            <select id="id_status" name="status" class="form-select form-select-sm">
+                <option value="">All Statuses</option>
+                {% for value, label in status_choices %}
+                    <option value="{{ value }}" {% if selected_status == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label for="id_date" class="form-label small fw-semibold text-muted">Date</label>
+            <input id="id_date" type="date" name="date" value="{{ selected_date }}" class="form-control form-control-sm">
+        </div>
+        <div class="col-12 d-flex flex-wrap justify-content-end gap-2 mt-2">
+            <a href="{% url 'departments:reservation_list' %}" class="btn btn-sm btn-outline-secondary">
+                <i class="bi bi-x-circle me-1"></i>Clear Filters
+            </a>
+            <button type="submit" class="btn btn-sm drlms-btn-navy fw-semibold px-3">
+                <i class="bi bi-funnel me-1"></i>Apply Filters
+            </button>
+        </div>
+    </form>
+</div>
+
+<!-- Reservations Table -->
+<div class="drlms-card">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-calendar2-week me-2 text-cyan-dark"></i>Reservation Requests</h6>
+        <span class="badge drlms-navy-badge">
+            {% if is_paginated %}
+                {{ page_obj.paginator.count }} total
+            {% else %}
+                {{ reservation_rows|length }} entries
+            {% endif %}
+        </span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Title &amp; Laboratory</th>
+                    <th>Date &amp; Time</th>
+                    <th>Attendees</th>
+                    {% if is_reservation_manager %}
+                        <th>Requester</th>
+                    {% endif %}
+                    <th>Status</th>
+                    <th class="text-end">Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in reservation_rows %}
+                    <tr>
+                        <td>
+                            <a href="{% url 'departments:reservation_detail' row.id %}" class="fw-semibold text-navy text-decoration-none">
+                                {{ row.title }}
+                            </a>
+                            <div class="small text-muted">
+                                {{ row.laboratory.name }} ({{ row.laboratory.code }})
+                            </div>
+                        </td>
+                        <td class="small text-nowrap">
+                            <div class="fw-semibold text-navy">{{ row.reservation_date|date:"d M Y" }}</div>
+                            <span class="text-muted">{{ row.start_time|time:"H:i" }} – {{ row.end_time|time:"H:i" }}</span>
+                        </td>
+                        <td class="small">{{ row.expected_attendees }}</td>
+                        {% if is_reservation_manager %}
+                            <td class="small fw-semibold text-navy">{{ row.requester_display }}</td>
+                        {% endif %}
+                        <td>
+                            {% if row.status == 'APPROVED' %}
+                                <span class="badge bg-success badge-status">{{ row.status_display }}</span>
+                            {% elif row.status == 'PENDING' %}
+                                <span class="badge bg-warning text-dark badge-status">{{ row.status_display }}</span>
+                            {% elif row.status == 'REJECTED' %}
+                                <span class="badge bg-danger badge-status">{{ row.status_display }}</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status">{{ row.status_display }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="text-end text-nowrap">
+                            <a href="{% url 'departments:reservation_detail' row.id %}" class="btn btn-sm btn-outline-secondary">
+                                View
+                            </a>
+                            {% if is_reservation_manager and row.status == 'PENDING' %}
+                                <a href="{% url 'departments:reservation_approve' row.id %}" class="btn btn-sm btn-outline-success">
+                                    Approve
+                                </a>
+                                <a href="{% url 'departments:reservation_reject' row.id %}" class="btn btn-sm btn-outline-danger">
+                                    Reject
+                                </a>
+                            {% elif row.is_own and row.status == 'PENDING' %}
+                                <a href="{% url 'departments:reservation_cancel' row.id %}" class="btn btn-sm btn-outline-danger">
+                                    Cancel
+                                </a>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="{% if is_reservation_manager %}6{% else %}5{% endif %}" class="text-center text-muted py-4 small">
+                            <i class="bi bi-info-circle me-1"></i>No lab reservations found matching your scope and filters.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% if is_paginated %}
+        <div class="px-3 py-3 border-top d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div class="small text-muted">
+                Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}
+            </div>
+            <nav aria-label="Reservation pagination">
+                <ul class="pagination pagination-sm mb-0">
+                    {% if page_obj.has_previous %}
+                        <li class="page-item">
+                            <a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if selected_status %}&amp;status={{ selected_status|urlencode }}{% endif %}{% if selected_laboratory %}&amp;laboratory={{ selected_laboratory|urlencode }}{% endif %}{% if selected_date %}&amp;date={{ selected_date|urlencode }}{% endif %}{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}">
+                                Previous
+                            </a>
+                        </li>
+                    {% else %}
+                        <li class="page-item disabled"><span class="page-link">Previous</span></li>
+                    {% endif %}
+                    {% if page_obj.has_next %}
+                        <li class="page-item">
+                            <a class="page-link" href="?page={{ page_obj.next_page_number }}{% if selected_status %}&amp;status={{ selected_status|urlencode }}{% endif %}{% if selected_laboratory %}&amp;laboratory={{ selected_laboratory|urlencode }}{% endif %}{% if selected_date %}&amp;date={{ selected_date|urlencode }}{% endif %}{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}">
+                                Next
+                            </a>
+                        </li>
+                    {% else %}
+                        <li class="page-item disabled"><span class="page-link">Next</span></li>
+                    {% endif %}
+                </ul>
+            </nav>
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

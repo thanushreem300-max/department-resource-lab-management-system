@@ -179,6 +179,9 @@ class AdminDashboardView(RoleRequiredMixin, TemplateView):
             'total_resources_count': Resource.objects.aggregate(total=Sum('quantity'))['total'] or 0,
             'open_tickets_count': all_tickets.exclude(status__in=TERMINAL_TICKET_STATUSES).count(),
             'total_tickets_count': all_tickets.count(),
+            'pending_reservations_count': LabReservation.objects.filter(
+                status=LabReservation.ReservationStatus.PENDING,
+            ).count(),
             'role_counts': {
                 'STUDENT': role_counts.get(User.Role.STUDENT, 0),
                 'FACULTY': role_counts.get(User.Role.FACULTY, 0),
