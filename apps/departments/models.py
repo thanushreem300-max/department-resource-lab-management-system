@@ -251,29 +251,86 @@ class LabReservation(models.Model):
                 end_dt = timezone.make_aware(end_dt)
             self.timespan = DateTimeTZRange(start_dt, end_dt, '[)')
 
+    def _validate_reservation_rules(
+        self,
+        *,
+        is_new: bool,
+        schedule_changed: bool,
+        lab_changed: bool,
+        attendees_changed: bool,
+    ):
+        """Validate temporal, capacity, and laboratory-active rules without blocking past status transitions."""
+        errors = {}
+        today = timezone.localdate()
+        now_time = timezone.localtime().time()
+
+        if self.start_time and self.end_time and self.end_time <= self.start_time:
+            errors['end_time'] = "End time must be strictly after start time."
+
+        if is_new or schedule_changed:
+            if self.reservation_date and self.reservation_date < today:
+                errors['reservation_date'] = "Reservation date cannot be in the past."
+            elif (
+                self.reservation_date == today
+                and self.start_time
+                and self.start_time <= now_time
+            ):
+                errors['start_time'] = "Same-day reservation start time must be in the future."
+
+        if is_new or attendees_changed or lab_changed:
+            if self.expected_attendees is None or self.expected_attendees < 1:
+                errors['expected_attendees'] = "Expected attendees must be at least 1."
+            elif self.laboratory_id and self.expected_attendees > self.laboratory.seating_capacity:
+                errors['expected_attendees'] = (
+                    f"Expected attendees ({self.expected_attendees}) cannot exceed "
+                    f"lab capacity ({self.laboratory.seating_capacity})."
+                )
+
+        if (is_new or lab_changed) and self.laboratory_id and not self.laboratory.is_active:
+            errors['laboratory'] = "Cannot create a reservation for an inactive laboratory."
+
+        if errors:
+            raise ValidationError(errors)
+
+    def _detect_changes_for_validation(self):
+        """Determine whether schedule, laboratory, or attendee count changed on an existing reservation."""
+        if self._state.adding or not self.pk:
+            return True, True, True, True
+        existing = (
+            LabReservation.objects.filter(pk=self.pk)
+            .values('reservation_date', 'start_time', 'end_time', 'laboratory_id', 'expected_attendees')
+            .first()
+        )
+        if existing is None:
+            return True, True, True, True
+        schedule_changed = (
+            existing['reservation_date'] != self.reservation_date
+            or existing['start_time'] != self.start_time
+            or existing['end_time'] != self.end_time
+        )
+        lab_changed = existing['laboratory_id'] != self.laboratory_id
+        attendees_changed = existing['expected_attendees'] != self.expected_attendees
+        return False, schedule_changed, lab_changed, attendees_changed
+
     def clean(self):
         super().clean()
-        if self.start_time and self.end_time and self.end_time <= self.start_time:
-            raise ValidationError({
-                'end_time': "End time must be strictly after start time."
-            })
-        if self.reservation_date and self.reservation_date < timezone.now().date():
-            raise ValidationError({
-                'reservation_date': "Reservation date cannot be in the past."
-            })
-        if self.laboratory and self.expected_attendees > self.laboratory.seating_capacity:
-            raise ValidationError({
-                'expected_attendees': f"Expected attendees ({self.expected_attendees}) cannot exceed lab capacity ({self.laboratory.seating_capacity})."
-            })
+        is_new, schedule_changed, lab_changed, attendees_changed = self._detect_changes_for_validation()
+        self._validate_reservation_rules(
+            is_new=is_new,
+            schedule_changed=schedule_changed,
+            lab_changed=lab_changed,
+            attendees_changed=attendees_changed,
+        )
         self.update_timespan()
 
     def save(self, *args, **kwargs):
-        # Enforce temporal validity directly at save time
-        if self.reservation_date and self.reservation_date < timezone.now().date():
-            raise ValidationError("Cannot save LabReservation: reservation date cannot be in the past.")
-
-        if self.start_time and self.end_time and self.end_time <= self.start_time:
-            raise ValidationError("Cannot save LabReservation: end time must be strictly after start time.")
+        is_new, schedule_changed, lab_changed, attendees_changed = self._detect_changes_for_validation()
+        self._validate_reservation_rules(
+            is_new=is_new,
+            schedule_changed=schedule_changed,
+            lab_changed=lab_changed,
+            attendees_changed=attendees_changed,
+        )
 
         # Recalculate timespan range before writing to database
         self.update_timespan()
