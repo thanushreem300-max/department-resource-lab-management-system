@@ -1,0 +1,64 @@
+{% extends 'base.html' %}
+{% load crispy_forms_tags %}
+
+{% block title %}Replace Policy: {{ requirement.software_name }} | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <div class="drlms-card">
+            <div class="px-4 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                    <h5 class="fw-bold text-navy mb-0"><i class="bi bi-arrow-left-right me-2 text-cyan-dark"></i>Replace Software Requirement Policy</h5>
+                    <small class="text-muted">{{ requirement.laboratory.name }} ({{ requirement.laboratory.code }}) &mdash; Laboratory cannot be changed.</small>
+                </div>
+                <a href="{% url 'workstations:requirement_detail' requirement.pk %}" class="btn btn-sm btn-outline-secondary">
+                    <i class="bi bi-arrow-left me-1"></i>Back
+                </a>
+            </div>
+            <div class="p-4">
+                <div class="p-3 rounded-2 border drlms-surface-muted mb-3 small">
+                    <div class="fw-semibold text-navy mb-1">Current Policy: {{ requirement.software_name }}{% if requirement.expected_version %} ({{ requirement.expected_version }}){% endif %}</div>
+                    <div class="text-muted">
+                        Laboratory: {{ requirement.laboratory.code }}
+                        &bull; Scope: {% if requirement.applicable_resource %}{{ requirement.applicable_resource.asset_tag }}{% else %}Laboratory-wide{% endif %}
+                        &bull; OS: {{ requirement.get_applicable_os_family_display }}
+                        &bull; {% if requirement.is_mandatory %}Mandatory{% else %}Optional{% endif %}
+                        &bull; Status: {% if requirement.is_active %}Active{% else %}Retired{% endif %}
+                    </div>
+                </div>
+
+                {% if not requirement.is_active and not form %}
+                    <div class="alert alert-warning border small mb-3">
+                        <i class="bi bi-exclamation-circle me-1"></i>
+                        This requirement is currently retired and cannot be replaced. Reactivate it first or create a new requirement.
+                    </div>
+                    <div class="d-flex flex-wrap gap-2">
+                        <a href="{% url 'workstations:requirement_reactivate' requirement.pk %}" class="btn btn-sm btn-outline-success">
+                            <i class="bi bi-arrow-counterclockwise me-1"></i>Reactivate Requirement
+                        </a>
+                        <a href="{% url 'workstations:requirement_detail' requirement.pk %}" class="btn btn-sm btn-outline-secondary">Back to Details</a>
+                    </div>
+                {% else %}
+                    <div class="alert alert-light border small text-muted mb-3">
+                        <i class="bi bi-info-circle me-1"></i>
+                        Replacing atomically retires the current policy (preserving verification history) and creates a new active policy in the same laboratory.
+                        If you only want to edit technical notes, use the
+                        <a href="{% url 'workstations:requirement_notes' requirement.pk %}">Update Notes</a> page instead.
+                    </div>
+                    <form method="post" novalidate>
+                        {% csrf_token %}
+                        {{ form|crispy }}
+                        <div class="d-flex flex-wrap gap-2 mt-3">
+                            <button type="submit" class="btn drlms-btn-navy fw-semibold">
+                                <i class="bi bi-arrow-left-right me-1"></i>Retire &amp; Create Replacement
+                            </button>
+                            <a href="{% url 'workstations:requirement_detail' requirement.pk %}" class="btn btn-outline-secondary">Cancel</a>
+                        </div>
+                    </form>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

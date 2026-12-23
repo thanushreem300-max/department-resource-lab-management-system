@@ -1,0 +1,219 @@
+{% extends 'base.html' %}
+
+{% block title %}Software Requirements | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Software Requirements</h2>
+        <p class="text-muted small mb-0">
+            {% if user.is_admin_or_hod or user.is_superuser %}
+                Manage expected software compliance policies across all laboratories.
+            {% elif user.is_lab_incharge %}
+                Manage expected software compliance policies for your assigned laboratories.
+            {% else %}
+                Read-only expected software compliance policies for your department laboratories.
+            {% endif %}
+        </p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        {% if can_manage_requirements %}
+            <a href="{% url 'workstations:requirement_create' %}{% if selected_laboratory %}?laboratory={{ selected_laboratory|urlencode }}{% endif %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+                <i class="bi bi-plus-circle me-1"></i>Add Requirement
+            </a>
+        {% endif %}
+        <a href="{% url 'workstations:workstation_list' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-pc-display me-1"></i>Workstations
+        </a>
+    </div>
+</div>
+
+<!-- Summary Cards (role-scoped base totals) -->
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Total</span>
+                <i class="bi bi-list-check text-cyan-dark fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_requirements }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Active</span>
+                <i class="bi bi-check-circle text-success fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ active_requirements }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Mandatory</span>
+                <i class="bi bi-shield-check text-primary fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ mandatory_requirements }}</div>
+            <div class="text-muted" style="font-size: 0.72rem;">Active policies</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-6 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Optional</span>
+                <i class="bi bi-bookmark-check text-info fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ optional_requirements }}</div>
+            <div class="text-muted" style="font-size: 0.72rem;">Active policies</div>
+        </div>
+    </div>
+    <div class="col-12 col-md-6 col-xl">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="d-flex justify-content-between align-items-center">
+                <span class="text-muted small fw-semibold text-uppercase">Retired</span>
+                <i class="bi bi-archive text-secondary fs-5"></i>
+            </div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ retired_requirements }}</div>
+        </div>
+    </div>
+</div>
+
+<!-- Search & Filters -->
+<div class="drlms-card p-3 mb-4">
+    <form method="get" class="row g-2 align-items-end">
+        <div class="col-md-3">
+            <label for="id_q" class="form-label small fw-semibold text-muted">Search</label>
+            <input id="id_q" type="text" name="q" value="{{ search_query }}" class="form-control form-control-sm" placeholder="Software, version, lab, or tag...">
+        </div>
+        <div class="col-md-3">
+            <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
+            <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
+                <option value="">All Laboratories</option>
+                {% for lab in laboratories %}
+                    <option value="{{ lab.pk }}" {% if selected_laboratory == lab.pk|stringformat:"s" %}selected{% endif %}>
+                        {{ lab.code }} (Room {{ lab.room_number }})
+                    </option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label for="id_os_family" class="form-label small fw-semibold text-muted">OS Scope</label>
+            <select id="id_os_family" name="os_family" class="form-select form-select-sm">
+                <option value="">All OS Scopes</option>
+                {% for value, label in os_choices %}
+                    <option value="{{ value }}" {% if selected_os_family == value %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label for="id_lifecycle" class="form-label small fw-semibold text-muted">Lifecycle</label>
+            <select id="id_lifecycle" name="lifecycle" class="form-select form-select-sm">
+                <option value="all" {% if selected_lifecycle == 'all' %}selected{% endif %}>All (Active &amp; Retired)</option>
+                <option value="active" {% if selected_lifecycle == 'active' %}selected{% endif %}>Active Only</option>
+                <option value="retired" {% if selected_lifecycle == 'retired' %}selected{% endif %}>Retired Only</option>
+            </select>
+        </div>
+        <div class="col-md-2">
+            <label for="id_requirement_level" class="form-label small fw-semibold text-muted">Requirement Level</label>
+            <select id="id_requirement_level" name="requirement_level" class="form-select form-select-sm">
+                <option value="all" {% if selected_requirement_level == 'all' %}selected{% endif %}>All Levels</option>
+                <option value="mandatory" {% if selected_requirement_level == 'mandatory' %}selected{% endif %}>Mandatory</option>
+                <option value="optional" {% if selected_requirement_level == 'optional' %}selected{% endif %}>Optional</option>
+            </select>
+        </div>
+        <div class="col-12 d-flex flex-wrap justify-content-end gap-2 mt-2">
+            <a href="{% url 'workstations:requirement_list' %}" class="btn btn-sm btn-outline-secondary">
+                <i class="bi bi-x-circle me-1"></i>Clear Filters
+            </a>
+            <button type="submit" class="btn btn-sm drlms-btn-navy fw-semibold px-3">
+                <i class="bi bi-funnel me-1"></i>Apply Filters
+            </button>
+        </div>
+    </form>
+</div>
+
+<!-- Software Requirements Table -->
+<div class="drlms-card">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+        <h6 class="fw-bold text-navy mb-0"><i class="bi bi-list-check me-2 text-cyan-dark"></i>Software Requirement Policies</h6>
+        <span class="badge drlms-navy-badge">{{ requirements|length }} entries</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Software</th>
+                    <th>Laboratory</th>
+                    <th>Resource Scope</th>
+                    <th>OS Scope</th>
+                    <th>Level</th>
+                    <th>Status</th>
+                    <th class="text-end">Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for req in requirements %}
+                    <tr>
+                        <td>
+                            <a href="{% url 'workstations:requirement_detail' req.pk %}" class="fw-semibold text-navy text-decoration-none">
+                                {{ req.software_name }}
+                            </a>
+                            <div class="small text-muted">
+                                {% if req.expected_version %}Version: {{ req.expected_version }}{% else %}Any version{% endif %}
+                            </div>
+                        </td>
+                        <td class="small">
+                            <div class="fw-semibold text-navy">{{ req.laboratory.code }}</div>
+                            <span class="text-muted">{{ req.laboratory.name }}</span>
+                        </td>
+                        <td class="small">
+                            {% if req.applicable_resource %}
+                                <span class="badge bg-light text-dark border">{{ req.applicable_resource.asset_tag }}</span>
+                            {% else %}
+                                <span class="text-muted">All desktop groups</span>
+                            {% endif %}
+                        </td>
+                        <td class="small">{{ req.get_applicable_os_family_display }}</td>
+                        <td>
+                            {% if req.is_mandatory %}
+                                <span class="badge drlms-navy-badge">Mandatory</span>
+                            {% else %}
+                                <span class="badge bg-light text-dark border">Optional</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if req.is_active %}
+                                <span class="badge bg-success badge-status">Active</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status">Retired</span>
+                            {% endif %}
+                        </td>
+                        <td class="text-end text-nowrap">
+                            <a href="{% url 'workstations:requirement_detail' req.pk %}" class="btn btn-sm btn-outline-secondary">
+                                View
+                            </a>
+                            {% if can_manage_requirements %}
+                                <a href="{% url 'workstations:requirement_notes' req.pk %}" class="btn btn-sm btn-outline-dark">
+                                    Notes
+                                </a>
+                                {% if req.is_active %}
+                                    <a href="{% url 'workstations:requirement_replace' req.pk %}" class="btn btn-sm btn-outline-primary">
+                                        Replace
+                                    </a>
+                                {% endif %}
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="7" class="text-center text-muted py-4 small">
+                            <i class="bi bi-info-circle me-1"></i>No software requirements found matching your scope and filters.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

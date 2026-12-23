@@ -3433,3 +3433,766 @@ class WorkstationWebViewsAndFormsTests(TestCase):
         )
         self.assertFalse(status_form.is_valid())
         self.assertTrue(any('cannot exceed resource quantity' in msg for msg in status_form.non_field_errors()))
+
+
+class SoftwareRequirementWebViewsAndFormsTests(TestCase):
+    def setUp(self):
+        call_command('seed_aiml_inventory')
+        self.dept_aiml = Department.objects.get(code='AIML')
+        self.lab_a = Laboratory.objects.get(room_number='721A')
+        self.lab_b = Laboratory.objects.get(room_number='721B')
+        self.desktop_cat = ResourceCategory.objects.get(slug='computer-equipment')
+        self.consumable_cat = ResourceCategory.objects.create(
+            name='Req Web Cables',
+            slug='req-web-cables',
+            is_consumable=True,
+        )
+
+        self.dept_other = Department.objects.create(
+            name='Department of Computer Science & Engineering',
+            code='CSE',
+        )
+        self.lab_other_dept = Laboratory.objects.create(
+            department=self.dept_other,
+            name='CSE Systems Lab',
+            code='CSE-LAB-101',
+            building='Main Block',
+            room_number='101',
+            seating_capacity=20,
+            total_workstations=20,
+            is_active=True,
+        )
+
+        self.res_a1 = Resource.objects.get(asset_tag='BIT-AIML-721A-01')
+        self.res_a2 = Resource.objects.get(asset_tag='BIT-AIML-721A-02')
+        self.desktop_b = Resource.objects.get(asset_tag='BIT-AIML-721B-02')
+        self.projector_a = Resource.objects.get(asset_tag='BIT-AIML-721A-03')
+        self.consumable_a = Resource(
+            asset_tag='REQ-WEB-CONS-01',
+            name='USB Hub',
+            category=self.consumable_cat,
+            laboratory=self.lab_a,
+            quantity=5,
+            available_quantity=5,
+            storage_location='Room 721A',
+        )
+        self.consumable_a.save()
+
+        self.incharge_a = User.objects.create_user(
+            username='req_incharge_a',
+            email='req_incharge_a@college.edu',
+            university_id='STF-REQ-A',
+            first_name='Asha',
+            last_name='Rao',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.lab_a.in_charge = self.incharge_a
+        self.lab_a.save(update_fields=['in_charge'])
+
+        self.incharge_b = User.objects.create_user(
+            username='req_incharge_b',
+            email='req_incharge_b@college.edu',
+            university_id='STF-REQ-B',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.lab_b.in_charge = self.incharge_b
+        self.lab_b.save(update_fields=['in_charge'])
+
+        self.admin = User.objects.create_user(
+            username='req_admin',
+            email='req_admin@college.edu',
+            university_id='ADM-REQ-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.superuser = User.objects.create_superuser(
+            username='req_super',
+            email='req_super@college.edu',
+            university_id='SUP-REQ-01',
+            password='Password123!',
+        )
+        self.faculty_aiml = User.objects.create_user(
+            username='req_faculty_aiml',
+            email='req_faculty_aiml@college.edu',
+            university_id='FAC-REQ-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.faculty_hod = User.objects.create_user(
+            username='req_faculty_hod',
+            email='req_faculty_hod@college.edu',
+            university_id='FAC-REQ-HOD',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.dept_aiml.hod = self.faculty_hod
+        self.dept_aiml.save(update_fields=['hod'])
+
+        self.faculty_no_dept = User.objects.create_user(
+            username='req_faculty_nodept',
+            email='req_faculty_nodept@college.edu',
+            university_id='FAC-REQ-NONE',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=None,
+            must_change_password=False,
+        )
+        self.student = User.objects.create_user(
+            username='req_student',
+            email='req_student@college.edu',
+            university_id='1BI22AI222',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+
+        self.req_a_active = create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='Anaconda 3',
+            expected_version='5.2.0',
+            applicable_resource=self.res_a1,
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            is_mandatory=True,
+            notes='Initial install note',
+        )
+        self.req_a_retired = SoftwareRequirement.objects.create(
+            laboratory=self.lab_a,
+            software_name='Old Python 2',
+            expected_version='2.7.18',
+            applicable_os_family=SoftwareRequirement.ApplicableOS.LINUX,
+            is_mandatory=False,
+            is_active=False,
+            notes='Retired legacy runtime',
+        )
+        self.req_b_active = create_software_requirement(
+            laboratory=self.lab_b,
+            actor=self.incharge_b,
+            software_name='Keil',
+            expected_version='5.38',
+            applicable_os_family=SoftwareRequirement.ApplicableOS.WINDOWS,
+            is_mandatory=True,
+        )
+        self.req_other_dept = create_software_requirement(
+            laboratory=self.lab_other_dept,
+            actor=self.admin,
+            software_name='Wireshark',
+            expected_version='4.2.0',
+        )
+
+        # Workstation with sensitive hostname/IP to confirm no leak in requirement views
+        self.ws_a = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a1,
+            code='721A-REQ-WS01',
+            hostname='secret-ws-host-721a',
+            ip_address='10.20.30.40',
+        )
+
+    def _extract_json_script(self, response, script_id):
+        content = response.content.decode('utf-8')
+        match = re.search(
+            rf'<script id="{re.escape(script_id)}" type="application/json">(.*?)</script>',
+            content,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, f"Expected json_script #{script_id} in response")
+        return json.loads(match.group(1))
+
+    def test_authorization_matrix_and_hod_no_dept_isolation(self):
+        all_urls = [
+            reverse('workstations:requirement_list'),
+            reverse('workstations:requirement_create'),
+            reverse('workstations:requirement_detail', args=[self.req_a_active.pk]),
+            reverse('workstations:requirement_notes', args=[self.req_a_active.pk]),
+            reverse('workstations:requirement_retire', args=[self.req_a_active.pk]),
+            reverse('workstations:requirement_reactivate', args=[self.req_a_retired.pk]),
+            reverse('workstations:requirement_replace', args=[self.req_a_active.pk]),
+        ]
+        # Anonymous redirects to login
+        for url in all_urls:
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 302)
+            self.assertIn(reverse('users:login'), resp['Location'])
+
+        # Student receives 403 on all requirement URLs
+        self.client.force_login(self.student)
+        for url in all_urls:
+            self.assertEqual(self.client.get(url).status_code, 403)
+
+        # Faculty (including HOD) can read own department, 403 on mutations
+        for fac in (self.faculty_aiml, self.faculty_hod):
+            self.client.force_login(fac)
+            list_resp = self.client.get(reverse('workstations:requirement_list'))
+            self.assertEqual(list_resp.status_code, 200)
+            self.assertContains(list_resp, 'Anaconda 3')
+            self.assertContains(list_resp, 'Keil')
+            self.assertNotContains(list_resp, 'Wireshark')
+            self.assertEqual(
+                self.client.get(
+                    reverse('workstations:requirement_detail', args=[self.req_a_active.pk])
+                ).status_code,
+                200,
+            )
+            self.assertEqual(
+                self.client.get(
+                    reverse('workstations:requirement_detail', args=[self.req_other_dept.pk])
+                ).status_code,
+                404,
+            )
+            for write_url in (
+                reverse('workstations:requirement_create'),
+                reverse('workstations:requirement_notes', args=[self.req_a_active.pk]),
+                reverse('workstations:requirement_retire', args=[self.req_a_active.pk]),
+                reverse('workstations:requirement_reactivate', args=[self.req_a_retired.pk]),
+                reverse('workstations:requirement_replace', args=[self.req_a_active.pk]),
+            ):
+                self.assertEqual(self.client.get(write_url).status_code, 403)
+                self.assertEqual(self.client.post(write_url, {}).status_code, 403)
+
+        # Faculty without department gets empty list and 404 on detail
+        self.client.force_login(self.faculty_no_dept)
+        empty_resp = self.client.get(reverse('workstations:requirement_list'))
+        self.assertEqual(empty_resp.status_code, 200)
+        self.assertEqual(empty_resp.context['total_requirements'], 0)
+        self.assertNotContains(empty_resp, 'Anaconda 3')
+        self.assertEqual(
+            self.client.get(
+                reverse('workstations:requirement_detail', args=[self.req_a_active.pk])
+            ).status_code,
+            404,
+        )
+
+        # Admin and superuser can access all laboratories
+        for mgr in (self.admin, self.superuser):
+            self.client.force_login(mgr)
+            resp = self.client.get(reverse('workstations:requirement_list'))
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, 'Anaconda 3')
+            self.assertContains(resp, 'Keil')
+            self.assertContains(resp, 'Wireshark')
+            self.assertEqual(
+                self.client.get(
+                    reverse('workstations:requirement_detail', args=[self.req_other_dept.pk])
+                ).status_code,
+                200,
+            )
+
+    def test_cross_lab_idor_and_forged_post_rejection(self):
+        self.client.force_login(self.incharge_a)
+
+        # Cross-lab GET/POST on lab B requirement returns 404
+        for name in (
+            'requirement_detail',
+            'requirement_notes',
+            'requirement_retire',
+            'requirement_reactivate',
+            'requirement_replace',
+        ):
+            url = reverse(f'workstations:{name}', args=[self.req_b_active.pk])
+            self.assertEqual(self.client.get(url).status_code, 404)
+            if name != 'requirement_detail':
+                self.assertEqual(self.client.post(url, {}).status_code, 404)
+
+        audit_before = AuditLog.objects.count()
+        count_before = SoftwareRequirement.objects.count()
+
+        # Forged lab B ID on create rejected
+        forged_lab = self.client.post(
+            reverse('workstations:requirement_create'),
+            {
+                'laboratory': str(self.lab_b.pk),
+                'software_name': 'Forged Lab App',
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.ANY,
+                'is_mandatory': 'on',
+            },
+        )
+        self.assertEqual(forged_lab.status_code, 200)
+        self.assertTrue(forged_lab.context['form'].errors)
+
+        # Forged lab B desktop resource on create in lab A rejected
+        forged_res = self.client.post(
+            reverse('workstations:requirement_create'),
+            {
+                'laboratory': str(self.lab_a.pk),
+                'applicable_resource': str(self.desktop_b.pk),
+                'software_name': 'Forged Res App',
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.ANY,
+                'is_mandatory': 'on',
+            },
+        )
+        self.assertEqual(forged_res.status_code, 200)
+        self.assertIn('applicable_resource', forged_res.context['form'].errors)
+
+        # Forged lab B resource on replace in lab A rejected
+        forged_rep = self.client.post(
+            reverse('workstations:requirement_replace', args=[self.req_a_active.pk]),
+            {
+                'software_name': 'Anaconda 3',
+                'expected_version': '2024.10',
+                'applicable_resource': str(self.desktop_b.pk),
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.WINDOWS,
+                'is_mandatory': 'on',
+            },
+        )
+        self.assertEqual(forged_rep.status_code, 200)
+        self.assertIn('applicable_resource', forged_rep.context['form'].errors)
+
+        self.assertEqual(SoftwareRequirement.objects.count(), count_before)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+    def test_create_requirement_workflows_validation_and_json_script(self):
+        self.client.force_login(self.incharge_a)
+
+        # GET with ?laboratory preselection and scoped json_script resources
+        get_resp = self.client.get(
+            reverse('workstations:requirement_create') + f'?laboratory={self.lab_a.pk}'
+        )
+        self.assertEqual(get_resp.status_code, 200)
+        resources_json = self._extract_json_script(get_resp, 'requirement-resources-data')
+        res_ids = {item['id'] for item in resources_json}
+        self.assertIn(str(self.res_a1.pk), res_ids)
+        self.assertIn(str(self.res_a2.pk), res_ids)
+        self.assertNotIn(str(self.desktop_b.pk), res_ids)
+        self.assertNotIn(str(self.projector_a.pk), res_ids)
+        self.assertNotIn(str(self.consumable_a.pk), res_ids)
+
+        audit_before = AuditLog.objects.count()
+
+        # Blank name, projector, consumable, and duplicate normalized name rejected
+        for payload in (
+            {
+                'laboratory': str(self.lab_a.pk),
+                'software_name': '   ',
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.ANY,
+            },
+            {
+                'laboratory': str(self.lab_a.pk),
+                'software_name': 'Projector App',
+                'applicable_resource': str(self.projector_a.pk),
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.ANY,
+            },
+            {
+                'laboratory': str(self.lab_a.pk),
+                'software_name': 'Cable App',
+                'applicable_resource': str(self.consumable_a.pk),
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.ANY,
+            },
+            {
+                'laboratory': str(self.lab_a.pk),
+                'software_name': 'anaconda 3',
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.ANY,
+            },
+        ):
+            bad_resp = self.client.post(reverse('workstations:requirement_create'), payload)
+            self.assertEqual(bad_resp.status_code, 200)
+            self.assertTrue(bad_resp.context['form'].errors)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # Valid laboratory-wide requirement
+        resp_wide = self.client.post(
+            reverse('workstations:requirement_create'),
+            {
+                'laboratory': str(self.lab_a.pk),
+                'software_name': '  MongoDB  ',
+                'expected_version': ' 1.43.0 ',
+                'applicable_resource': '',
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.LINUX,
+                'is_mandatory': 'on',
+                'notes': 'Lab-wide DB engine',
+            },
+        )
+        created_wide = SoftwareRequirement.objects.get(
+            laboratory=self.lab_a,
+            software_name='MongoDB',
+        )
+        self.assertRedirects(
+            resp_wide,
+            reverse('workstations:requirement_detail', args=[created_wide.pk]),
+        )
+        self.assertIsNone(created_wide.applicable_resource_id)
+        self.assertEqual(created_wide.expected_version, '1.43.0')
+
+        # Valid desktop-resource-scoped requirement
+        resp_scoped = self.client.post(
+            reverse('workstations:requirement_create'),
+            {
+                'laboratory': str(self.lab_a.pk),
+                'software_name': 'Tableau',
+                'expected_version': '2024.2',
+                'applicable_resource': str(self.res_a2.pk),
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.WINDOWS,
+                'notes': 'OptiPlex 7010 only',
+            },
+        )
+        created_scoped = SoftwareRequirement.objects.get(
+            laboratory=self.lab_a,
+            software_name='Tableau',
+        )
+        self.assertRedirects(
+            resp_scoped,
+            reverse('workstations:requirement_detail', args=[created_scoped.pk]),
+        )
+        self.assertEqual(created_scoped.applicable_resource_id, self.res_a2.pk)
+        self.assertFalse(created_scoped.is_mandatory)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 2)
+
+    def test_list_filters_summary_counts_and_malformed_uuid(self):
+        self.client.force_login(self.admin)
+        url = reverse('workstations:requirement_list')
+
+        # Default lifecycle is ALL (shows both active and retired)
+        resp_all = self.client.get(url)
+        self.assertEqual(resp_all.status_code, 200)
+        self.assertEqual(resp_all.context['selected_lifecycle'], 'all')
+        self.assertEqual(resp_all.context['total_requirements'], 4)
+        self.assertEqual(resp_all.context['active_requirements'], 3)
+        self.assertEqual(resp_all.context['mandatory_requirements'], 3)
+        self.assertEqual(resp_all.context['optional_requirements'], 0)
+        self.assertEqual(resp_all.context['retired_requirements'], 1)
+        self.assertContains(resp_all, 'Anaconda 3')
+        self.assertContains(resp_all, 'Old Python 2')
+
+        # Lifecycle filters
+        resp_active = self.client.get(url, {'lifecycle': 'active'})
+        self.assertContains(resp_active, 'Anaconda 3')
+        self.assertNotContains(resp_active, 'Old Python 2')
+
+        resp_retired = self.client.get(url, {'lifecycle': 'retired'})
+        self.assertContains(resp_retired, 'Old Python 2')
+        self.assertNotContains(resp_retired, 'Anaconda 3')
+
+        # Mandatory / optional filter
+        resp_opt = self.client.get(url, {'requirement_level': 'optional'})
+        self.assertContains(resp_opt, 'Old Python 2')
+        self.assertNotContains(resp_opt, 'Anaconda 3')
+
+        resp_mand = self.client.get(url, {'requirement_level': 'mandatory'})
+        self.assertContains(resp_mand, 'Anaconda 3')
+        self.assertNotContains(resp_mand, 'Old Python 2')
+
+        # Laboratory, OS, and search filters (software, version, lab code/name, asset tag)
+        self.assertNotContains(
+            self.client.get(url, {'laboratory': str(self.lab_a.pk)}),
+            'Keil',
+        )
+        resp_os = self.client.get(url, {'os_family': 'LINUX'})
+        self.assertContains(resp_os, 'Old Python 2')
+        self.assertNotContains(resp_os, 'Anaconda 3')
+
+        for q, expected, excluded in (
+            ('Anaconda', 'Anaconda 3', 'Keil'),
+            ('5.38', 'Keil', 'Anaconda 3'),
+            ('721B', 'Keil', 'Anaconda 3'),
+            ('Turing', 'Keil', 'Anaconda 3'),
+            ('BIT-AIML-721A-01', 'Anaconda 3', 'Keil'),
+        ):
+            r = self.client.get(url, {'q': q})
+            self.assertContains(r, expected)
+            self.assertNotContains(r, excluded)
+
+        # Malformed UUID returns 200 with empty list (no 500)
+        bad_uuid_resp = self.client.get(url, {'laboratory': 'not-a-valid-uuid'})
+        self.assertEqual(bad_uuid_resp.status_code, 200)
+        self.assertEqual(len(bad_uuid_resp.context['requirements']), 0)
+
+    def test_faculty_privacy_and_manager_audit_actor_privacy(self):
+        self.client.force_login(self.faculty_aiml)
+        detail_url = reverse('workstations:requirement_detail', args=[self.req_a_active.pk])
+        resp_fac = self.client.get(detail_url)
+        self.assertEqual(resp_fac.status_code, 200)
+        self.assertNotIn('recent_audit_entries', resp_fac.context)
+        self.assertNotIn('replacement_requirement', resp_fac.context)
+        self.assertNotContains(resp_fac, 'Recent Audit History')
+        self.assertNotContains(resp_fac, 'Update Notes')
+        self.assertNotContains(resp_fac, 'Replace Policy')
+        self.assertNotContains(resp_fac, 'Retire')
+        self.assertNotContains(resp_fac, 'license_type')
+        self.assertNotContains(resp_fac, 'secret-ws-host-721a')
+        self.assertNotContains(resp_fac, '10.20.30.40')
+
+        # Manager sees audit history with safe actor display name (no email / USN in audit context or table)
+        self.client.force_login(self.incharge_a)
+        resp_mgr = self.client.get(detail_url)
+        self.assertEqual(resp_mgr.status_code, 200)
+        self.assertIn('recent_audit_entries', resp_mgr.context)
+        audit_entries = resp_mgr.context['recent_audit_entries']
+        self.assertTrue(audit_entries)
+        for entry in audit_entries:
+            self.assertEqual(entry['actor_display'], 'Asha Rao')
+            self.assertNotIn(self.incharge_a.email, entry['actor_display'])
+            self.assertNotIn(self.incharge_a.university_id, entry['actor_display'])
+
+        # Scope HTML privacy check to the audit table so the logged-in user's own navbar ID is preserved
+        mgr_html = resp_mgr.content.decode('utf-8')
+        audit_match = re.search(
+            r'Recent Audit History.*?<table[^>]*>(.*?)</table>',
+            mgr_html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(audit_match, "Expected Recent Audit History table in manager response")
+        audit_table_html = audit_match.group(1)
+        self.assertIn('Asha Rao', audit_table_html)
+        self.assertNotIn(self.incharge_a.email, audit_table_html)
+        self.assertNotIn(self.incharge_a.university_id, audit_table_html)
+        self.assertNotContains(resp_mgr, self.incharge_a.email)
+
+    def test_notes_update_active_and_retired_and_noop_skip(self):
+        self.client.force_login(self.incharge_a)
+        for req in (self.req_a_active, self.req_a_retired):
+            notes_url = reverse('workstations:requirement_notes', args=[req.pk])
+            get_resp = self.client.get(notes_url)
+            self.assertContains(
+                get_resp,
+                'Do not enter passwords, licence keys, or personal contact details in technical notes.',
+            )
+
+            audit_before = AuditLog.objects.count()
+            # No-op submission creates no audit entry
+            noop_resp = self.client.post(notes_url, {'notes': req.notes}, follow=True)
+            self.assertEqual(noop_resp.status_code, 200)
+            self.assertEqual(AuditLog.objects.count(), audit_before)
+            self.assertContains(noop_resp, 'No changes detected')
+
+            # Changed notes creates 1 audit entry and leaves policy untouched
+            old_name, old_ver = req.software_name, req.expected_version
+            old_active, old_mand = req.is_active, req.is_mandatory
+            upd_resp = self.client.post(
+                notes_url,
+                {'notes': '  Updated operational guidance  '},
+                follow=True,
+            )
+            self.assertEqual(upd_resp.status_code, 200)
+            req.refresh_from_db()
+            self.assertEqual(req.notes, 'Updated operational guidance')
+            self.assertEqual(req.software_name, old_name)
+            self.assertEqual(req.expected_version, old_ver)
+            self.assertEqual(req.is_active, old_active)
+            self.assertEqual(req.is_mandatory, old_mand)
+            self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+    def test_retire_and_reactivate_confirmation_preservation_and_conflicts(self):
+        verif = record_workstation_verification(
+            workstation=self.ws_a,
+            actor=self.incharge_a,
+            confirmed_os_family=Workstation.OSFamily.WINDOWS,
+            submitted_items=[
+                {
+                    'software_name': 'Anaconda 3',
+                    'installed_version': '5.2.0',
+                    'result': SoftwareVerificationItem.CheckResult.INSTALLED,
+                }
+            ],
+        )
+        self.client.force_login(self.incharge_a)
+
+        # GET confirmation page does not mutate data
+        retire_url = reverse('workstations:requirement_retire', args=[self.req_a_active.pk])
+        audit_before = AuditLog.objects.count()
+        self.assertEqual(self.client.get(retire_url).status_code, 200)
+        self.req_a_active.refresh_from_db()
+        self.assertTrue(self.req_a_active.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # POST retires and preserves verification snapshot
+        self.client.post(retire_url, {'reason': 'Upgrade planned'}, follow=True)
+        self.req_a_active.refresh_from_db()
+        self.assertFalse(self.req_a_active.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+        self.assertTrue(
+            SoftwareVerificationItem.objects.filter(
+                verification=verif,
+                requirement=self.req_a_active,
+            ).exists()
+        )
+
+        # Repeated retire is a no-op
+        noop_retire = self.client.post(retire_url, {'reason': 'Repeat'}, follow=True)
+        self.assertContains(noop_retire, 'already retired')
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+        # Duplicate active-name conflict prevents reactivation
+        create_software_requirement(
+            laboratory=self.lab_a,
+            actor=self.incharge_a,
+            software_name='anaconda 3',
+            expected_version='2024.10',
+        )
+        reactivate_url = reverse('workstations:requirement_reactivate', args=[self.req_a_active.pk])
+        audit_before_conflict = AuditLog.objects.count()
+        conflict_resp = self.client.post(reactivate_url, {'reason': 'Restore old'})
+        self.assertEqual(conflict_resp.status_code, 200)
+        non_field_errors = conflict_resp.context['form'].non_field_errors()
+        self.assertTrue(
+            any(
+                "An active software requirement for 'Anaconda 3' already exists in this laboratory." in msg
+                for msg in non_field_errors
+            ),
+            f"Expected duplicate active requirement error in non_field_errors, got: {non_field_errors}",
+        )
+        self.assertContains(
+            conflict_resp,
+            'already exists in this laboratory',
+        )
+        self.req_a_active.refresh_from_db()
+        self.assertFalse(self.req_a_active.is_active)
+        self.assertEqual(AuditLog.objects.count(), audit_before_conflict)
+
+        # Reactivate retired requirement without conflict succeeds; repeat is no-op
+        react_ok_url = reverse('workstations:requirement_reactivate', args=[self.req_a_retired.pk])
+        self.client.get(react_ok_url)
+        self.req_a_retired.refresh_from_db()
+        self.assertFalse(self.req_a_retired.is_active)
+
+        self.client.post(react_ok_url, {'reason': 'Legacy batch needed'}, follow=True)
+        self.req_a_retired.refresh_from_db()
+        self.assertTrue(self.req_a_retired.is_active)
+        audit_after_react = AuditLog.objects.count()
+        self.assertEqual(audit_after_react, audit_before_conflict + 1)
+
+        noop_react = self.client.post(react_ok_url, {}, follow=True)
+        self.assertContains(noop_react, 'already active')
+        self.assertEqual(AuditLog.objects.count(), audit_after_react)
+
+    def test_replace_workflow_widening_notes_only_noop_and_replacement_history_link(self):
+        self.client.force_login(self.incharge_a)
+        replace_url = reverse('workstations:requirement_replace', args=[self.req_a_active.pk])
+
+        # Identical replacement is a no-op (no new row, no audit)
+        audit_before = AuditLog.objects.count()
+        count_before = SoftwareRequirement.objects.count()
+        noop_resp = self.client.post(
+            replace_url,
+            {
+                'software_name': self.req_a_active.software_name,
+                'expected_version': self.req_a_active.expected_version,
+                'applicable_resource': str(self.req_a_active.applicable_resource_id),
+                'applicable_os_family': self.req_a_active.applicable_os_family,
+                'is_mandatory': 'on',
+                'notes': self.req_a_active.notes,
+            },
+            follow=True,
+        )
+        self.assertContains(noop_resp, 'No changes detected')
+        self.assertEqual(SoftwareRequirement.objects.count(), count_before)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # Notes-only replacement rejected and directs user to Notes
+        notes_only_resp = self.client.post(
+            replace_url,
+            {
+                'software_name': self.req_a_active.software_name,
+                'expected_version': self.req_a_active.expected_version,
+                'applicable_resource': str(self.req_a_active.applicable_resource_id),
+                'applicable_os_family': self.req_a_active.applicable_os_family,
+                'is_mandatory': 'on',
+                'notes': 'Only changed note',
+            },
+        )
+        self.assertEqual(notes_only_resp.status_code, 200)
+        self.assertIn('update_software_requirement_notes', str(notes_only_resp.context['form'].errors))
+        self.assertEqual(SoftwareRequirement.objects.count(), count_before)
+        self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # Policy replacement widening resource scope to lab-wide (None) succeeds & redirects to new detail
+        ok_resp = self.client.post(
+            replace_url,
+            {
+                'software_name': 'Anaconda 3',
+                'expected_version': '2024.10',
+                'applicable_resource': '',
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.ANY,
+                'is_mandatory': 'on',
+                'notes': 'Upgraded lab-wide',
+                'reason': 'Annual refresh',
+            },
+        )
+        self.req_a_active.refresh_from_db()
+        self.assertFalse(self.req_a_active.is_active)
+        replacement = SoftwareRequirement.objects.get(
+            laboratory=self.lab_a,
+            software_name='Anaconda 3',
+            is_active=True,
+        )
+        self.assertIsNone(replacement.applicable_resource_id)
+        self.assertEqual(replacement.expected_version, '2024.10')
+        self.assertRedirects(
+            ok_resp,
+            reverse('workstations:requirement_detail', args=[replacement.pk]),
+        )
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+        # Retired requirement cannot be replaced (GET notice + POST rejected)
+        get_retired = self.client.get(replace_url)
+        self.assertContains(get_retired, 'currently retired and cannot be replaced')
+        post_retired = self.client.post(
+            replace_url,
+            {
+                'software_name': 'Anaconda 3',
+                'expected_version': '2025.01',
+                'applicable_resource': '',
+                'applicable_os_family': SoftwareRequirement.ApplicableOS.ANY,
+                'is_mandatory': 'on',
+            },
+        )
+        self.assertEqual(post_retired.status_code, 200)
+        self.assertTrue(post_retired.context['form'].non_field_errors() or post_retired.context['form'].errors)
+
+        # Manager sees replacement history link on retired requirement detail pointing to replacement
+        old_detail_url = reverse('workstations:requirement_detail', args=[self.req_a_active.pk])
+        new_detail_url = reverse('workstations:requirement_detail', args=[replacement.pk])
+        mgr_old_detail = self.client.get(old_detail_url)
+        self.assertContains(mgr_old_detail, 'View Replacement Policy')
+        self.assertContains(mgr_old_detail, f'href="{new_detail_url}"')
+
+        # Faculty does NOT see replacement history link or replacement_requirement context
+        self.client.force_login(self.faculty_aiml)
+        fac_old_detail = self.client.get(old_detail_url)
+        self.assertNotIn('replacement_requirement', fac_old_detail.context)
+        self.assertNotContains(fac_old_detail, 'View Replacement Policy')
+
+    def test_sidebar_navigation_visibility_and_active_state(self):
+        req_url = reverse('workstations:requirement_list')
+        ws_url = reverse('workstations:workstation_list')
+
+        for user in (self.faculty_aiml, self.incharge_a, self.admin):
+            self.client.force_login(user)
+            req_resp = self.client.get(req_url)
+            self.assertContains(req_resp, f'href="{req_url}"')
+            html_req = req_resp.content.decode('utf-8')
+            self.assertRegex(
+                html_req,
+                rf'class="nav-link drlms-nav-link active"\s+href="{re.escape(req_url)}"',
+            )
+            self.assertNotRegex(
+                html_req,
+                rf'class="nav-link drlms-nav-link active"\s+href="{re.escape(ws_url)}"',
+            )
+
+            ws_resp = self.client.get(ws_url)
+            html_ws = ws_resp.content.decode('utf-8')
+            self.assertRegex(
+                html_ws,
+                rf'class="nav-link drlms-nav-link active"\s+href="{re.escape(ws_url)}"',
+            )
+            self.assertNotRegex(
+                html_ws,
+                rf'class="nav-link drlms-nav-link active"\s+href="{re.escape(req_url)}"',
+            )
+
+        self.client.force_login(self.student)
+        student_dash = self.client.get(reverse('core:student_dashboard'))
+        self.assertNotContains(student_dash, f'href="{req_url}"')

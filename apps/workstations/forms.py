@@ -9,7 +9,9 @@ from apps.users.models import User
 from apps.users.permissions import user_can_manage_laboratory, user_has_role
 from apps.workstations.models import (
     DESKTOP_CATEGORY_SLUG,
+    SoftwareRequirement,
     Workstation,
+    normalize_software_name,
     normalize_whitespace,
 )
 
@@ -396,3 +398,268 @@ class WorkstationStatusForm(_RemapExcludedFieldErrorsMixin, forms.ModelForm):
             error_message="You are not authorized to change this workstation's status.",
         )
         return super().save(commit=commit)
+
+
+NOTES_PRIVACY_HELP_TEXT = (
+    'Do not enter passwords, licence keys, or personal contact details in technical notes.'
+)
+
+
+class _RequirementPolicyCleanMixin:
+    """Shared whitespace normalization for SoftwareRequirement policy forms."""
+
+    def clean_software_name(self):
+        name = normalize_software_name(self.cleaned_data.get('software_name'))
+        if not name:
+            raise ValidationError("Software name cannot be blank.")
+        return name
+
+    def clean_expected_version(self):
+        return normalize_whitespace(self.cleaned_data.get('expected_version'))
+
+    def clean_notes(self):
+        return (self.cleaned_data.get('notes') or '').strip()
+
+
+class SoftwareRequirementCreateForm(_RequirementPolicyCleanMixin, forms.Form):
+    """Plain form to collect validated input for create_software_requirement()."""
+
+    laboratory = forms.ModelChoiceField(
+        queryset=Laboratory.objects.none(),
+        empty_label='Select a laboratory...',
+        label='Laboratory',
+    )
+    software_name = forms.CharField(
+        max_length=150,
+        label='Software Name',
+        widget=forms.TextInput(attrs={'placeholder': 'e.g. Anaconda 3'}),
+    )
+    expected_version = forms.CharField(
+        max_length=50,
+        required=False,
+        label='Expected Version',
+        widget=forms.TextInput(attrs={'placeholder': 'e.g. 5.2.0 (optional)'}),
+    )
+    applicable_resource = forms.ModelChoiceField(
+        queryset=Resource.objects.none(),
+        required=False,
+        empty_label='All desktop groups in this laboratory',
+        label='Applicable Desktop Group (Optional)',
+        help_text='Leave blank to apply this requirement to all desktop workstations in the selected laboratory.',
+    )
+    applicable_os_family = forms.ChoiceField(
+        choices=SoftwareRequirement.ApplicableOS.choices,
+        initial=SoftwareRequirement.ApplicableOS.ANY,
+        label='Applicable OS Family',
+    )
+    is_mandatory = forms.BooleanField(
+        required=False,
+        initial=True,
+        label='Mandatory Requirement',
+        help_text='Uncheck if this software is optional for compliance.',
+    )
+    notes = forms.CharField(
+        required=False,
+        label='Technical Notes',
+        help_text=NOTES_PRIVACY_HELP_TEXT,
+        widget=forms.Textarea(
+            attrs={
+                'rows': 3,
+                'placeholder': 'Installation notes or lab-specific guidance (optional)...',
+            }
+        ),
+    )
+
+    def __init__(self, *args, actor=None, laboratory=None, **kwargs):
+        self.actor = actor
+        super().__init__(*args, **kwargs)
+
+        permitted_labs = _permitted_laboratories_for_actor(self.actor)
+        self.fields['laboratory'].queryset = permitted_labs
+
+        if self.is_bound:
+            raw_lab = self.data.get(self.add_prefix('laboratory'))
+            selected_lab = _resolve_selected_laboratory(raw_lab, permitted_labs)
+            if raw_lab and selected_lab is None:
+                self.fields['applicable_resource'].queryset = Resource.objects.none()
+            else:
+                self.fields['applicable_resource'].queryset = _permitted_desktop_resources_for_actor(
+                    self.actor,
+                    laboratory=selected_lab,
+                )
+        else:
+            candidate_lab = laboratory if laboratory is not None else self.initial.get('laboratory')
+            selected_lab = _resolve_selected_laboratory(candidate_lab, permitted_labs)
+            self.fields['applicable_resource'].queryset = _permitted_desktop_resources_for_actor(
+                self.actor,
+                laboratory=selected_lab,
+            )
+
+    def clean(self):
+        cleaned_data = super().clean()
+        if not _is_valid_workstation_actor(self.actor):
+            raise ValidationError("You are not authorized to create software requirements.")
+
+        laboratory = cleaned_data.get('laboratory')
+        resource = cleaned_data.get('applicable_resource')
+
+        if laboratory and not user_can_manage_laboratory(self.actor, laboratory):
+            self.add_error('laboratory', "You are not authorized to manage the selected laboratory.")
+
+        if resource:
+            if not user_can_manage_laboratory(self.actor, resource.laboratory):
+                self.add_error(
+                    'applicable_resource',
+                    "You are not authorized to use a desktop resource from that laboratory.",
+                )
+            elif resource.category.is_consumable or resource.category.slug != DESKTOP_CATEGORY_SLUG:
+                self.add_error(
+                    'applicable_resource',
+                    "Selected resource must belong to the non-consumable computer-equipment category.",
+                )
+            elif laboratory and resource.laboratory_id != laboratory.id:
+                self.add_error(
+                    'applicable_resource',
+                    "Selected desktop resource does not belong to the chosen laboratory.",
+                )
+
+        return cleaned_data
+
+
+class SoftwareRequirementNotesForm(forms.Form):
+    """Plain form to collect updated notes for update_software_requirement_notes()."""
+
+    notes = forms.CharField(
+        required=False,
+        label='Technical Notes',
+        help_text=NOTES_PRIVACY_HELP_TEXT,
+        widget=forms.Textarea(
+            attrs={
+                'rows': 4,
+                'placeholder': 'Update technical notes (optional)...',
+            }
+        ),
+    )
+
+    def clean_notes(self):
+        return (self.cleaned_data.get('notes') or '').strip()
+
+
+class SoftwareRequirementLifecycleReasonForm(forms.Form):
+    """Plain confirmation form capturing an optional reason for retire/reactivate actions."""
+
+    reason = forms.CharField(
+        required=False,
+        max_length=500,
+        label='Reason / Remarks',
+        widget=forms.Textarea(
+            attrs={
+                'rows': 3,
+                'placeholder': 'Optional reason for this status change...',
+            }
+        ),
+    )
+
+    def clean_reason(self):
+        return (self.cleaned_data.get('reason') or '').strip()
+
+
+class SoftwareRequirementReplaceForm(_RequirementPolicyCleanMixin, forms.Form):
+    """Plain form to replace an active requirement's policy without changing its laboratory."""
+
+    software_name = forms.CharField(
+        max_length=150,
+        label='Software Name',
+        widget=forms.TextInput(attrs={'placeholder': 'e.g. Anaconda 3'}),
+    )
+    expected_version = forms.CharField(
+        max_length=50,
+        required=False,
+        label='Expected Version',
+        widget=forms.TextInput(attrs={'placeholder': 'e.g. 2024.10 (optional)'}),
+    )
+    applicable_resource = forms.ModelChoiceField(
+        queryset=Resource.objects.none(),
+        required=False,
+        empty_label='All desktop groups in this laboratory',
+        label='Applicable Desktop Group (Optional)',
+        help_text='Clear to widen scope to all desktop workstations in this laboratory.',
+    )
+    applicable_os_family = forms.ChoiceField(
+        choices=SoftwareRequirement.ApplicableOS.choices,
+        label='Applicable OS Family',
+    )
+    is_mandatory = forms.BooleanField(
+        required=False,
+        label='Mandatory Requirement',
+        help_text='Uncheck if this software is optional for compliance.',
+    )
+    notes = forms.CharField(
+        required=False,
+        label='Technical Notes',
+        help_text=NOTES_PRIVACY_HELP_TEXT,
+        widget=forms.Textarea(
+            attrs={
+                'rows': 3,
+                'placeholder': 'Technical notes for the replacement policy (optional)...',
+            }
+        ),
+    )
+    reason = forms.CharField(
+        required=False,
+        max_length=500,
+        label='Replacement Reason / Remarks',
+        widget=forms.Textarea(
+            attrs={
+                'rows': 2,
+                'placeholder': 'Optional reason for replacing this policy...',
+            }
+        ),
+    )
+
+    def __init__(self, *args, actor=None, requirement=None, **kwargs):
+        self.actor = actor
+        self.requirement = requirement
+        super().__init__(*args, **kwargs)
+
+        if (
+            _is_valid_workstation_actor(self.actor)
+            and self.requirement is not None
+            and self.requirement.laboratory_id
+            and user_can_manage_laboratory(self.actor, self.requirement.laboratory)
+        ):
+            self.fields['applicable_resource'].queryset = _permitted_desktop_resources_for_actor(
+                self.actor,
+                laboratory=self.requirement.laboratory,
+            )
+        else:
+            self.fields['applicable_resource'].queryset = Resource.objects.none()
+
+    def clean_reason(self):
+        return (self.cleaned_data.get('reason') or '').strip()
+
+    def clean(self):
+        cleaned_data = super().clean()
+        if (
+            not _is_valid_workstation_actor(self.actor)
+            or self.requirement is None
+            or not getattr(self.requirement, 'pk', None)
+            or not self.requirement.laboratory_id
+            or not user_can_manage_laboratory(self.actor, self.requirement.laboratory)
+        ):
+            raise ValidationError("You are not authorized to replace this software requirement.")
+
+        resource = cleaned_data.get('applicable_resource')
+        if resource:
+            if resource.laboratory_id != self.requirement.laboratory_id:
+                self.add_error(
+                    'applicable_resource',
+                    "Selected desktop resource does not belong to this requirement's laboratory.",
+                )
+            elif resource.category.is_consumable or resource.category.slug != DESKTOP_CATEGORY_SLUG:
+                self.add_error(
+                    'applicable_resource',
+                    "Selected resource must belong to the non-consumable computer-equipment category.",
+                )
+
+        return cleaned_data

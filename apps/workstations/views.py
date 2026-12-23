@@ -6,7 +6,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
 from django.shortcuts import redirect
 from django.urls import reverse
-from django.views.generic import CreateView, DetailView, ListView, UpdateView
+from django.views.generic import CreateView, DetailView, FormView, ListView, UpdateView
 
 from apps.core.audit import log_audit_event
 from apps.core.models import AuditLog
@@ -15,6 +15,10 @@ from apps.inventory.models import Resource
 from apps.users.models import User
 from apps.users.permissions import RoleRequiredMixin, user_can_manage_laboratory, user_has_role
 from apps.workstations.forms import (
+    SoftwareRequirementCreateForm,
+    SoftwareRequirementLifecycleReasonForm,
+    SoftwareRequirementNotesForm,
+    SoftwareRequirementReplaceForm,
     WORKSTATION_MANAGER_ROLES,
     WorkstationRegistrationForm,
     WorkstationStatusForm,
@@ -22,7 +26,15 @@ from apps.workstations.forms import (
     _permitted_desktop_resources_for_actor,
     _permitted_laboratories_for_actor,
 )
-from apps.workstations.models import DESKTOP_CATEGORY_SLUG, Workstation
+from apps.workstations.models import DESKTOP_CATEGORY_SLUG, SoftwareRequirement, Workstation
+from apps.workstations.services import (
+    create_software_requirement,
+    get_verifier_display_name,
+    reactivate_software_requirement,
+    replace_software_requirement,
+    retire_software_requirement,
+    update_software_requirement_notes,
+)
 
 WORKSTATION_READ_ROLES = (User.Role.ADMIN, User.Role.LAB_INCHARGE, User.Role.FACULTY)
 
@@ -596,3 +608,499 @@ class WorkstationStatusView(_WorkstationManageMixin, UpdateView):
             f"Workstation {saved.code} status updated to {saved.get_status_display()}.",
         )
         return redirect(self.get_success_url())
+
+
+def _base_requirement_queryset():
+    """Shared select_related base queryset for SoftwareRequirement list and detail views."""
+    return SoftwareRequirement.objects.select_related(
+        'laboratory',
+        'laboratory__department',
+        'laboratory__in_charge',
+        'applicable_resource',
+        'applicable_resource__category',
+    )
+
+
+def _readable_requirements_for_user(user):
+    """Return requirements readable by user (strictly department-scoped for FACULTY, no fallback)."""
+    base_qs = _base_requirement_queryset()
+    if not user or not getattr(user, 'is_authenticated', False):
+        return base_qs.none()
+    if _is_admin_user(user):
+        return base_qs
+    if user.role == User.Role.LAB_INCHARGE:
+        return base_qs.filter(laboratory__in_charge=user)
+    if user.role == User.Role.FACULTY:
+        if user.department_id is None:
+            return base_qs.none()
+        return base_qs.filter(laboratory__department_id=user.department_id)
+    return base_qs.none()
+
+
+def _manageable_requirements_for_user(user):
+    """Return requirements manageable by user (ADMIN/superuser all labs; LAB_INCHARGE assigned labs)."""
+    base_qs = _base_requirement_queryset()
+    if not user or not getattr(user, 'is_authenticated', False):
+        return base_qs.none()
+    if _is_admin_user(user):
+        return base_qs
+    if user.role == User.Role.LAB_INCHARGE:
+        return base_qs.filter(laboratory__in_charge=user)
+    return base_qs.none()
+
+
+class _RequirementManageMixin(RoleRequiredMixin):
+    """Shared authorization and lab-scoped queryset mixin for requirement lifecycle views."""
+
+    allowed_roles = WORKSTATION_MANAGER_ROLES
+    model = SoftwareRequirement
+    context_object_name = 'requirement'
+
+    def get_queryset(self):
+        return _manageable_requirements_for_user(self.request.user)
+
+    def get_object(self, queryset=None):
+        obj = super().get_object(queryset=queryset)
+        if not user_can_manage_laboratory(self.request.user, obj.laboratory):
+            raise PermissionDenied(
+                "You are not authorized to manage software requirements in this laboratory."
+            )
+        return obj
+
+
+class SoftwareRequirementListView(RoleRequiredMixin, ListView):
+    """Role-scoped software requirements directory with search, OS, lifecycle, and level filters."""
+
+    allowed_roles = WORKSTATION_READ_ROLES
+    model = SoftwareRequirement
+    template_name = 'workstations/requirement_list.html'
+    context_object_name = 'requirements'
+
+    def get_queryset(self):
+        base_qs = _readable_requirements_for_user(self.request.user).order_by(
+            'laboratory__code',
+            '-is_active',
+            '-is_mandatory',
+            'software_name',
+        )
+        self.base_scoped_queryset = base_qs
+
+        queryset = base_qs
+        raw_lab = (self.request.GET.get('laboratory') or '').strip()
+        os_filter = (self.request.GET.get('os_family') or '').strip()
+        lifecycle_filter = (self.request.GET.get('lifecycle') or 'all').strip().lower()
+        level_filter = (self.request.GET.get('requirement_level') or 'all').strip().lower()
+        query = (self.request.GET.get('q') or '').strip()
+
+        if raw_lab:
+            lab_uuid = _parse_uuid(raw_lab)
+            if lab_uuid is None:
+                return queryset.none()
+            queryset = queryset.filter(laboratory_id=lab_uuid)
+
+        if os_filter in SoftwareRequirement.ApplicableOS.values:
+            queryset = queryset.filter(applicable_os_family=os_filter)
+
+        if lifecycle_filter == 'active':
+            queryset = queryset.filter(is_active=True)
+        elif lifecycle_filter == 'retired':
+            queryset = queryset.filter(is_active=False)
+
+        if level_filter == 'mandatory':
+            queryset = queryset.filter(is_mandatory=True)
+        elif level_filter == 'optional':
+            queryset = queryset.filter(is_mandatory=False)
+
+        if query:
+            queryset = queryset.filter(
+                Q(software_name__icontains=query)
+                | Q(expected_version__icontains=query)
+                | Q(laboratory__code__icontains=query)
+                | Q(laboratory__name__icontains=query)
+                | Q(applicable_resource__asset_tag__icontains=query)
+            )
+
+        return queryset
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        user = self.request.user
+        base_qs = getattr(self, 'base_scoped_queryset', _readable_requirements_for_user(user))
+
+        summary_counts = base_qs.aggregate(
+            total_requirements=Count('id'),
+            active_requirements=Count('id', filter=Q(is_active=True)),
+            mandatory_requirements=Count(
+                'id',
+                filter=Q(is_active=True, is_mandatory=True),
+            ),
+            optional_requirements=Count(
+                'id',
+                filter=Q(is_active=True, is_mandatory=False),
+            ),
+            retired_requirements=Count('id', filter=Q(is_active=False)),
+        )
+
+        lifecycle_val = (self.request.GET.get('lifecycle') or 'all').strip().lower()
+        if lifecycle_val not in ('all', 'active', 'retired'):
+            lifecycle_val = 'all'
+        level_val = (self.request.GET.get('requirement_level') or 'all').strip().lower()
+        if level_val not in ('all', 'mandatory', 'optional'):
+            level_val = 'all'
+
+        context.update({
+            'laboratories': _readable_laboratories_for_user(user),
+            'os_choices': SoftwareRequirement.ApplicableOS.choices,
+            'selected_laboratory': (self.request.GET.get('laboratory') or '').strip(),
+            'selected_os_family': (self.request.GET.get('os_family') or '').strip(),
+            'selected_lifecycle': lifecycle_val,
+            'selected_requirement_level': level_val,
+            'search_query': (self.request.GET.get('q') or '').strip(),
+            'can_manage_requirements': user_has_role(user, WORKSTATION_MANAGER_ROLES),
+            **summary_counts,
+        })
+        return context
+
+
+class SoftwareRequirementCreateView(RoleRequiredMixin, FormView):
+    """Create a new active software requirement via the Step 2B service layer."""
+
+    allowed_roles = WORKSTATION_MANAGER_ROLES
+    form_class = SoftwareRequirementCreateForm
+    template_name = 'workstations/requirement_create_form.html'
+
+    def _get_preselected_laboratory(self):
+        lab_uuid = _parse_uuid(self.request.GET.get('laboratory'))
+        if lab_uuid is None:
+            return None
+        return _permitted_laboratories_for_actor(self.request.user).filter(pk=lab_uuid).first()
+
+    def get_initial(self):
+        initial = super().get_initial()
+        if self.request.method == 'GET':
+            preselected_lab = self._get_preselected_laboratory()
+            if preselected_lab is not None:
+                initial['laboratory'] = preselected_lab
+        return initial
+
+    def get_form_kwargs(self):
+        kwargs = super().get_form_kwargs()
+        kwargs['actor'] = self.request.user
+        if self.request.method == 'GET':
+            preselected_lab = self._get_preselected_laboratory()
+            if preselected_lab is not None:
+                kwargs['laboratory'] = preselected_lab
+        return kwargs
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        permitted_resources = _permitted_desktop_resources_for_actor(self.request.user)
+        context['resources_data'] = [
+            {
+                'id': str(res.pk),
+                'laboratory_id': str(res.laboratory_id),
+                'label': f"{res.name} [{res.asset_tag}] - {res.laboratory.code}",
+            }
+            for res in permitted_resources
+        ]
+        return context
+
+    def form_valid(self, form):
+        try:
+            requirement = create_software_requirement(
+                laboratory=form.cleaned_data['laboratory'],
+                actor=self.request.user,
+                software_name=form.cleaned_data['software_name'],
+                expected_version=form.cleaned_data['expected_version'],
+                applicable_resource=form.cleaned_data['applicable_resource'],
+                applicable_os_family=form.cleaned_data['applicable_os_family'],
+                is_mandatory=form.cleaned_data['is_mandatory'],
+                notes=form.cleaned_data['notes'],
+                request=self.request,
+            )
+        except ValidationError as exc:
+            _attach_validation_error(form, exc)
+            return self.form_invalid(form)
+
+        messages.success(
+            self.request,
+            f"Software requirement '{requirement.software_name}' created for {requirement.laboratory.code}.",
+        )
+        return redirect('workstations:requirement_detail', pk=requirement.pk)
+
+
+class SoftwareRequirementDetailView(RoleRequiredMixin, DetailView):
+    """Display software requirement policy details, verification usage count, and manager-only history."""
+
+    allowed_roles = WORKSTATION_READ_ROLES
+    model = SoftwareRequirement
+    template_name = 'workstations/requirement_detail.html'
+    context_object_name = 'requirement'
+
+    def get_queryset(self):
+        return _readable_requirements_for_user(self.request.user)
+
+    def get_object(self, queryset=None):
+        obj = super().get_object(queryset=queryset)
+        user = self.request.user
+        if not _is_admin_user(user):
+            if user.role == User.Role.LAB_INCHARGE:
+                if not user_can_manage_laboratory(user, obj.laboratory):
+                    raise PermissionDenied(
+                        "You are not authorized to view software requirements in this laboratory."
+                    )
+            elif user.role == User.Role.FACULTY:
+                if user.department_id is None or obj.laboratory.department_id != user.department_id:
+                    raise PermissionDenied(
+                        "You are not authorized to view software requirements outside your department."
+                    )
+            else:
+                raise PermissionDenied("You do not have permission to view this software requirement.")
+        return obj
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        requirement = self.object
+        can_manage = user_can_manage_laboratory(self.request.user, requirement.laboratory)
+
+        context.update({
+            'verification_usage_count': requirement.verification_items.count(),
+            'can_manage_requirement': can_manage,
+        })
+
+        if can_manage:
+            raw_logs = (
+                AuditLog.objects.filter(
+                    target_model=SoftwareRequirement.__name__,
+                    target_object_id=str(requirement.pk),
+                )
+                .select_related('actor')
+                .order_by('-timestamp', '-id')[:10]
+            )
+            audit_entries = [
+                {
+                    'timestamp': entry.timestamp,
+                    'actor_display': get_verifier_display_name(entry.actor),
+                    'action_display': entry.get_action_display(),
+                    'changes': entry.changes,
+                }
+                for entry in raw_logs
+            ]
+            context['recent_audit_entries'] = audit_entries
+
+            if not requirement.is_active:
+                replacement_audit = (
+                    AuditLog.objects.filter(
+                        target_model=SoftwareRequirement.__name__,
+                        changes__event='software_requirement_replaced',
+                        changes__retired_requirement_id=str(requirement.pk),
+                    )
+                    .order_by('-timestamp', '-id')
+                    .first()
+                )
+                if replacement_audit is not None:
+                    rep_uuid = _parse_uuid(
+                        replacement_audit.changes.get('replacement_requirement_id')
+                    )
+                    if rep_uuid is not None:
+                        replacement_req = SoftwareRequirement.objects.filter(
+                            pk=rep_uuid,
+                            laboratory_id=requirement.laboratory_id,
+                        ).first()
+                        if replacement_req is not None:
+                            context['replacement_requirement'] = replacement_req
+
+        return context
+
+
+class SoftwareRequirementNotesView(_RequirementManageMixin, DetailView):
+    """Update technical notes in place on an active or retired software requirement."""
+
+    template_name = 'workstations/requirement_notes_form.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        if 'form' not in context:
+            context['form'] = SoftwareRequirementNotesForm(
+                initial={'notes': self.object.notes}
+            )
+        return context
+
+    def post(self, request, *args, **kwargs):
+        self.object = self.get_object()
+        form = SoftwareRequirementNotesForm(request.POST)
+        if not form.is_valid():
+            return self.render_to_response(self.get_context_data(form=form))
+
+        previous_notes = self.object.notes
+        new_notes = form.cleaned_data['notes']
+
+        try:
+            updated = update_software_requirement_notes(
+                requirement=self.object,
+                actor=request.user,
+                notes=new_notes,
+                request=request,
+            )
+        except ValidationError as exc:
+            _attach_validation_error(form, exc)
+            return self.render_to_response(self.get_context_data(form=form))
+
+        if previous_notes == updated.notes:
+            messages.info(
+                request,
+                f"No changes detected in notes for '{updated.software_name}'.",
+            )
+        else:
+            messages.success(
+                request,
+                f"Notes updated for '{updated.software_name}'.",
+            )
+        return redirect('workstations:requirement_detail', pk=updated.pk)
+
+
+class SoftwareRequirementRetireView(_RequirementManageMixin, DetailView):
+    """Confirmation page and POST handler to retire an active software requirement."""
+
+    template_name = 'workstations/requirement_retire_form.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        if 'form' not in context:
+            context['form'] = SoftwareRequirementLifecycleReasonForm()
+        return context
+
+    def post(self, request, *args, **kwargs):
+        self.object = self.get_object()
+        form = SoftwareRequirementLifecycleReasonForm(request.POST)
+        if not form.is_valid():
+            return self.render_to_response(self.get_context_data(form=form))
+
+        was_active = self.object.is_active
+        try:
+            retired = retire_software_requirement(
+                requirement=self.object,
+                actor=request.user,
+                reason=form.cleaned_data['reason'],
+                request=request,
+            )
+        except ValidationError as exc:
+            _attach_validation_error(form, exc)
+            return self.render_to_response(self.get_context_data(form=form))
+
+        if not was_active:
+            messages.info(
+                request,
+                f"Software requirement '{retired.software_name}' is already retired.",
+            )
+        else:
+            messages.success(
+                request,
+                f"Software requirement '{retired.software_name}' retired successfully.",
+            )
+        return redirect('workstations:requirement_detail', pk=retired.pk)
+
+
+class SoftwareRequirementReactivateView(_RequirementManageMixin, DetailView):
+    """Confirmation page and POST handler to reactivate a retired software requirement."""
+
+    template_name = 'workstations/requirement_reactivate_form.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        if 'form' not in context:
+            context['form'] = SoftwareRequirementLifecycleReasonForm()
+        return context
+
+    def post(self, request, *args, **kwargs):
+        self.object = self.get_object()
+        form = SoftwareRequirementLifecycleReasonForm(request.POST)
+        if not form.is_valid():
+            return self.render_to_response(self.get_context_data(form=form))
+
+        was_active = self.object.is_active
+        try:
+            reactivated = reactivate_software_requirement(
+                requirement=self.object,
+                actor=request.user,
+                reason=form.cleaned_data['reason'],
+                request=request,
+            )
+        except ValidationError as exc:
+            _attach_validation_error(form, exc)
+            return self.render_to_response(self.get_context_data(form=form))
+
+        if was_active:
+            messages.info(
+                request,
+                f"Software requirement '{reactivated.software_name}' is already active.",
+            )
+        else:
+            messages.success(
+                request,
+                f"Software requirement '{reactivated.software_name}' reactivated successfully.",
+            )
+        return redirect('workstations:requirement_detail', pk=reactivated.pk)
+
+
+class SoftwareRequirementReplaceView(_RequirementManageMixin, DetailView):
+    """Atomically retire an active requirement and create a replacement policy via service layer."""
+
+    template_name = 'workstations/requirement_replace_form.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        if 'form' not in context and self.object.is_active:
+            context['form'] = SoftwareRequirementReplaceForm(
+                actor=self.request.user,
+                requirement=self.object,
+                initial={
+                    'software_name': self.object.software_name,
+                    'expected_version': self.object.expected_version,
+                    'applicable_resource': self.object.applicable_resource_id,
+                    'applicable_os_family': self.object.applicable_os_family,
+                    'is_mandatory': self.object.is_mandatory,
+                    'notes': self.object.notes,
+                },
+            )
+        return context
+
+    def post(self, request, *args, **kwargs):
+        self.object = self.get_object()
+        form = SoftwareRequirementReplaceForm(
+            request.POST,
+            actor=request.user,
+            requirement=self.object,
+        )
+        if not form.is_valid():
+            return self.render_to_response(self.get_context_data(form=form))
+
+        try:
+            result = replace_software_requirement(
+                requirement=self.object,
+                actor=request.user,
+                software_name=form.cleaned_data['software_name'],
+                expected_version=form.cleaned_data['expected_version'],
+                applicable_resource=form.cleaned_data['applicable_resource'],
+                applicable_os_family=form.cleaned_data['applicable_os_family'],
+                is_mandatory=form.cleaned_data['is_mandatory'],
+                notes=form.cleaned_data['notes'],
+                reason=form.cleaned_data['reason'],
+                request=request,
+            )
+        except ValidationError as exc:
+            _attach_validation_error(form, exc)
+            return self.render_to_response(self.get_context_data(form=form))
+
+        if result.pk == self.object.pk:
+            messages.info(
+                request,
+                f"No changes detected for software requirement '{self.object.software_name}'.",
+            )
+            return redirect('workstations:requirement_detail', pk=self.object.pk)
+
+        messages.success(
+            request,
+            f"Software requirement '{self.object.software_name}' retired and replaced with '{result.software_name}'.",
+        )
+        return redirect('workstations:requirement_detail', pk=result.pk)

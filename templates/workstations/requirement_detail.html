@@ -1,0 +1,184 @@
+{% extends 'base.html' %}
+
+{% block title %}{{ requirement.software_name }} | Software Requirements | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+            <h2 class="h3 fw-bold text-navy mb-0">{{ requirement.software_name }}</h2>
+            {% if requirement.is_active %}
+                <span class="badge bg-success badge-status">Active</span>
+            {% else %}
+                <span class="badge bg-secondary badge-status">Retired</span>
+            {% endif %}
+            {% if requirement.is_mandatory %}
+                <span class="badge drlms-navy-badge">Mandatory</span>
+            {% else %}
+                <span class="badge bg-light text-dark border">Optional</span>
+            {% endif %}
+        </div>
+        <p class="text-muted small mb-0">
+            {{ requirement.laboratory.name }} ({{ requirement.laboratory.code }})
+            {% if requirement.expected_version %}&bull; Expected Version: {{ requirement.expected_version }}{% else %}&bull; Version: Any{% endif %}
+        </p>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+        {% if can_manage_requirement %}
+            <a href="{% url 'workstations:requirement_notes' requirement.pk %}" class="btn btn-sm btn-outline-dark">
+                <i class="bi bi-journal-text me-1"></i>Update Notes
+            </a>
+            {% if requirement.is_active %}
+                <a href="{% url 'workstations:requirement_replace' requirement.pk %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+                    <i class="bi bi-arrow-left-right me-1"></i>Replace Policy
+                </a>
+                <a href="{% url 'workstations:requirement_retire' requirement.pk %}" class="btn btn-sm btn-outline-danger">
+                    <i class="bi bi-archive me-1"></i>Retire
+                </a>
+            {% else %}
+                <a href="{% url 'workstations:requirement_reactivate' requirement.pk %}" class="btn btn-sm btn-outline-success">
+                    <i class="bi bi-arrow-counterclockwise me-1"></i>Reactivate
+                </a>
+            {% endif %}
+        {% endif %}
+        <a href="{% url 'workstations:requirement_list' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-arrow-left me-1"></i>Back to Requirements
+        </a>
+    </div>
+</div>
+
+{% if can_manage_requirement and replacement_requirement %}
+    <div class="alert alert-info border small d-flex flex-wrap justify-content-between align-items-center gap-2 mb-4">
+        <div>
+            <i class="bi bi-arrow-left-right me-1"></i>
+            This retired requirement was replaced by
+            <strong>{{ replacement_requirement.software_name }}</strong>{% if replacement_requirement.expected_version %} ({{ replacement_requirement.expected_version }}){% endif %}.
+        </div>
+        <a href="{% url 'workstations:requirement_detail' replacement_requirement.pk %}" class="btn btn-sm btn-outline-primary">
+            View Replacement Policy
+        </a>
+    </div>
+{% endif %}
+
+<div class="row g-4">
+    <div class="col-lg-8">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-list-check me-2 text-cyan-dark"></i>Requirement Policy Specification</h6>
+            </div>
+            <div class="p-4">
+                <dl class="row small mb-0">
+                    <dt class="col-sm-4 text-muted mb-2">Software Name</dt>
+                    <dd class="col-sm-8 fw-semibold text-navy mb-2">{{ requirement.software_name }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Expected Version</dt>
+                    <dd class="col-sm-8 mb-2">{{ requirement.expected_version|default:"Any version" }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Laboratory</dt>
+                    <dd class="col-sm-8 mb-2">
+                        <span class="fw-semibold text-navy">{{ requirement.laboratory.name }}</span>
+                        ({{ requirement.laboratory.code }}, Room {{ requirement.laboratory.room_number }})
+                    </dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Resource Scope</dt>
+                    <dd class="col-sm-8 mb-2">
+                        {% if requirement.applicable_resource %}
+                            <span class="badge bg-light text-dark border">{{ requirement.applicable_resource.asset_tag }}</span>
+                            <span class="text-muted ms-1">{{ requirement.applicable_resource.name }}</span>
+                        {% else %}
+                            Laboratory-wide (all desktop groups)
+                        {% endif %}
+                    </dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Applicable OS Family</dt>
+                    <dd class="col-sm-8 mb-2">{{ requirement.get_applicable_os_family_display }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Requirement Level</dt>
+                    <dd class="col-sm-8 mb-2">{% if requirement.is_mandatory %}Mandatory{% else %}Optional{% endif %}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Lifecycle Status</dt>
+                    <dd class="col-sm-8 mb-2">{% if requirement.is_active %}Active Policy{% else %}Retired Policy{% endif %}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Technical Notes</dt>
+                    <dd class="col-sm-8 mb-2">{{ requirement.notes|default:"—"|linebreaksbr }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-2">Created At</dt>
+                    <dd class="col-sm-8 text-muted mb-2">{{ requirement.created_at|date:"d M Y, H:i" }}</dd>
+
+                    <dt class="col-sm-4 text-muted mb-0">Last Updated</dt>
+                    <dd class="col-sm-8 text-muted mb-0">{{ requirement.updated_at|date:"d M Y, H:i" }}</dd>
+                </dl>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-4">
+        <div class="drlms-card h-100">
+            <div class="px-3 py-3 border-bottom drlms-surface-muted">
+                <h6 class="fw-bold text-navy mb-0"><i class="bi bi-clock-history me-2 text-cyan-dark"></i>Historical Usage</h6>
+            </div>
+            <div class="p-4">
+                <div class="display-6 fw-bold text-navy">{{ verification_usage_count }}</div>
+                <p class="small text-muted mb-0 mt-1">
+                    Historical workstation verification item snapshot{{ verification_usage_count|pluralize }} linked to this requirement.
+                    Snapshots are preserved permanently even after retirement.
+                </p>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% if can_manage_requirement %}
+    <div class="drlms-card mt-4">
+        <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">
+            <h6 class="fw-bold text-navy mb-0"><i class="bi bi-journal-check me-2 text-cyan-dark"></i>Recent Audit History</h6>
+            <span class="badge bg-light text-dark border">Latest {{ recent_audit_entries|length }}</span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th>Timestamp</th>
+                        <th>Actor</th>
+                        <th>Action</th>
+                        <th>Summary</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entry in recent_audit_entries %}
+                        <tr>
+                            <td class="small text-muted text-nowrap">{{ entry.timestamp|date:"d M Y, H:i" }}</td>
+                            <td class="small fw-semibold text-navy">{{ entry.actor_display }}</td>
+                            <td><span class="badge bg-light text-dark border">{{ entry.action_display }}</span></td>
+                            <td class="small text-muted">
+                                {% if entry.changes.event == 'software_requirement_created' %}
+                                    Created in {{ entry.changes.laboratory }}
+                                    {% if entry.changes.expected_version %}(v{{ entry.changes.expected_version }}){% endif %}
+                                {% elif entry.changes.event == 'software_requirement_notes_updated' %}
+                                    Updated technical notes
+                                {% elif entry.changes.event == 'software_requirement_retired' %}
+                                    Retired policy{% if entry.changes.reason %} &bull; {{ entry.changes.reason }}{% endif %}
+                                {% elif entry.changes.event == 'software_requirement_reactivated' %}
+                                    Reactivated policy{% if entry.changes.reason %} &bull; {{ entry.changes.reason }}{% endif %}
+                                {% elif entry.changes.event == 'software_requirement_replaced' %}
+                                    Replaced previous requirement{% if entry.changes.previous.expected_version %} (v{{ entry.changes.previous.expected_version }}){% endif %}
+                                    with {% if entry.changes.new.expected_version %}v{{ entry.changes.new.expected_version }}{% else %}updated policy{% endif %}
+                                    {% if entry.changes.reason %} &bull; {{ entry.changes.reason }}{% endif %}
+                                {% else %}
+                                    {{ entry.changes.event|default:"Recorded change" }}
+                                {% endif %}
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="4" class="text-center text-muted py-4 small">
+                                No audit log entries recorded for this software requirement yet.
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+{% endif %}
+{% endblock %}

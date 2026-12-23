@@ -1,0 +1,52 @@
+{% extends 'base.html' %}
+{% load crispy_forms_tags %}
+
+{% block title %}Reactivate Requirement: {{ requirement.software_name }} | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-7">
+        <div class="drlms-card">
+            <div class="px-4 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                    <h5 class="fw-bold text-navy mb-0"><i class="bi bi-arrow-counterclockwise me-2 text-success"></i>Reactivate Requirement</h5>
+                    <small class="text-muted">{{ requirement.software_name }} &bull; {{ requirement.laboratory.name }} ({{ requirement.laboratory.code }})</small>
+                </div>
+                <a href="{% url 'workstations:requirement_detail' requirement.pk %}" class="btn btn-sm btn-outline-secondary">
+                    <i class="bi bi-arrow-left me-1"></i>Back
+                </a>
+            </div>
+            <div class="p-4">
+                <div class="p-3 rounded-2 border drlms-surface-muted mb-3 small">
+                    <div class="fw-semibold text-navy mb-1">{{ requirement.software_name }}{% if requirement.expected_version %} ({{ requirement.expected_version }}){% endif %}</div>
+                    <div class="text-muted">
+                        Scope: {% if requirement.applicable_resource %}{{ requirement.applicable_resource.asset_tag }}{% else %}Laboratory-wide{% endif %}
+                        &bull; OS: {{ requirement.get_applicable_os_family_display }}
+                        &bull; {% if requirement.is_mandatory %}Mandatory{% else %}Optional{% endif %}
+                        &bull; Current Status: {% if requirement.is_active %}Already Active{% else %}Retired{% endif %}
+                    </div>
+                </div>
+
+                <div class="alert alert-light border small text-muted mb-3">
+                    <div class="fw-semibold text-navy mb-1"><i class="bi bi-info-circle me-1"></i>Reactivation Notes</div>
+                    <ul class="mb-0 ps-3">
+                        <li>Reactivation fails if another active requirement in this laboratory already uses the same normalized software name.</li>
+                        <li>Once active again, this requirement will participate in future verification checklists and current compliance checks.</li>
+                    </ul>
+                </div>
+
+                <form method="post" novalidate>
+                    {% csrf_token %}
+                    {{ form|crispy }}
+                    <div class="d-flex flex-wrap gap-2 mt-3">
+                        <button type="submit" class="btn btn-success fw-semibold">
+                            <i class="bi bi-arrow-counterclockwise me-1"></i>Confirm Reactivate
+                        </button>
+                        <a href="{% url 'workstations:requirement_detail' requirement.pk %}" class="btn btn-outline-secondary">Cancel</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
