@@ -35,6 +35,7 @@
         </div>
     </div>
 </div>
+{{ resources_data|json_script:"maintenance-resources-data" }}
 {% endblock %}
 
 {% block extra_js %}
@@ -42,9 +43,10 @@
 document.addEventListener('DOMContentLoaded', function () {
     const labSelect = document.getElementById('id_laboratory');
     const resourceSelect = document.getElementById('id_resource');
-    if (!labSelect || !resourceSelect) return;
+    const dataEl = document.getElementById('maintenance-resources-data');
+    if (!labSelect || !resourceSelect || !dataEl) return;
 
-    const allResources = {{ resources_json|safe }};
+    const allResources = JSON.parse(dataEl.textContent || '[]');
 
     function filterEquipmentByLab() {
         const selectedLab = labSelect.value;

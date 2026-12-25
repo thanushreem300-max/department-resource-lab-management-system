@@ -74,6 +74,13 @@
                 <h6 class="fw-bold text-navy mb-0"><i class="bi bi-sliders me-2 text-cyan-dark"></i>Update Status &amp; Remarks</h6>
             </div>
             <div class="p-4">
+                {% if is_terminal_status %}
+                    <div class="alert alert-light border small text-muted mb-3" role="note">
+                        <i class="bi bi-lock me-1"></i>
+                        This complaint is in a terminal status (<strong>{{ ticket.get_status_display }}</strong>).
+                        Status transitions are locked; you may still update resolution remarks.
+                    </div>
+                {% endif %}
                 <form method="post" novalidate>
                     {% csrf_token %}
                     {{ form|crispy }}

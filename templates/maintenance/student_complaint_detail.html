@@ -46,7 +46,7 @@
         <dt class="col-sm-3 text-muted mb-2">Affected Equipment</dt>
         <dd class="col-sm-9 mb-2">
             {% if complaint.resource %}
-                {{ complaint.resource.name }}{% if complaint.resource.brand_model %} ({{ complaint.resource.brand_model }}){% endif %} [{{ complaint.resource.asset_tag }}]
+                {{ complaint.resource.name }}{% if complaint.resource.brand_model %} ({{ complaint.resource.brand_model }}){% endif %}
             {% else %}
                 General Laboratory Facility
             {% endif %}

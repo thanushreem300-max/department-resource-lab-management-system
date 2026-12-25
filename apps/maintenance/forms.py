@@ -4,6 +4,16 @@ from django.core.exceptions import ValidationError
 from apps.departments.models import Laboratory
 from apps.inventory.models import Resource
 from apps.maintenance.models import MaintenanceTicket
+from apps.maintenance.services import get_allowed_next_statuses
+
+
+class StudentSafeResourceChoiceField(forms.ModelChoiceField):
+    """Render student-facing equipment labels without internal asset tags or status codes."""
+
+    def label_from_instance(self, obj):
+        if obj.brand_model:
+            return f"{obj.name} — {obj.brand_model}"
+        return obj.name
 
 
 class StudentProblemReportForm(forms.Form):
@@ -18,7 +28,7 @@ class StudentProblemReportForm(forms.Form):
         choices=MaintenanceTicket.ProblemCategory.choices,
         label='Problem Category',
     )
-    resource = forms.ModelChoiceField(
+    resource = StudentSafeResourceChoiceField(
         queryset=Resource.objects.filter(laboratory__is_active=True)
         .select_related('laboratory')
         .order_by('laboratory__room_number', 'name'),
@@ -91,6 +101,15 @@ class ComplaintStatusUpdateForm(forms.Form):
             }
         ),
     )
+
+    def __init__(self, *args, current_status=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if current_status is not None:
+            allowed_values = get_allowed_next_statuses(current_status)
+            self.fields['status'].choices = [
+                (value, MaintenanceTicket.MaintenanceStatus(value).label)
+                for value in allowed_values
+            ]
 
     def clean_resolution_remarks(self):
         return (self.cleaned_data.get('resolution_remarks') or '').strip()

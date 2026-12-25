@@ -1,21 +1,45 @@
-import json
+import uuid
 
 from django.contrib import messages
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db.models import Q
-from django.shortcuts import get_object_or_404, redirect
+from django.shortcuts import redirect
 from django.urls import reverse_lazy
-from django.utils import timezone
 from django.views.generic import DetailView, FormView, ListView
 
-from apps.core.audit import log_audit_event
-from apps.core.models import AuditLog
 from apps.departments.models import Department, Laboratory
 from apps.inventory.models import Resource
 from apps.maintenance.forms import ComplaintStatusUpdateForm, StudentProblemReportForm
 from apps.maintenance.models import MaintenanceTicket
+from apps.maintenance.services import (
+    create_maintenance_ticket,
+    is_terminal_ticket_status,
+    update_maintenance_ticket_status,
+)
 from apps.users.models import User
 from apps.users.permissions import RoleRequiredMixin, user_can_manage_laboratory
+
+
+def _parse_uuid(raw_value):
+    """Parse a UUID string safely, returning None for empty or malformed values."""
+    text = (raw_value or '').strip()
+    if not text:
+        return None
+    try:
+        return uuid.UUID(text)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _attach_validation_error(form, exc):
+    """Map Django ValidationError field errors onto matching form fields or non-field errors."""
+    if hasattr(exc, 'error_dict'):
+        for field_name, error_list in exc.error_dict.items():
+            target_field = field_name if field_name in form.fields else None
+            for err in error_list:
+                form.add_error(target_field, err)
+        return
+    form.add_error(None, exc)
 
 
 class StudentProblemReportCreateView(RoleRequiredMixin, FormView):
@@ -33,43 +57,38 @@ class StudentProblemReportCreateView(RoleRequiredMixin, FormView):
             .select_related('laboratory')
             .order_by('laboratory__room_number', 'name')
         )
+        # Student-safe labels: omit internal asset_tag codes.
         payload = [
             {
                 'id': str(res.pk),
                 'laboratory_id': str(res.laboratory_id),
                 'label': (
-                    f"{res.name}"
-                    f"{' - ' + res.brand_model if res.brand_model else ''}"
-                    f" [{res.asset_tag}]"
+                    f"{res.name} — {res.brand_model}"
+                    if res.brand_model
+                    else res.name
                 ),
             }
             for res in resources
         ]
-        context['resources_json'] = json.dumps(payload)
+        context['resources_data'] = payload
         return context
 
     def form_valid(self, form):
         cleaned = form.cleaned_data
-        ticket = MaintenanceTicket.objects.create(
-            laboratory=cleaned['laboratory'],
-            category=cleaned['category'],
-            resource=cleaned.get('resource'),
-            reported_by=self.request.user,
-            title=cleaned['title'],
-            description=cleaned['description'],
-            status=MaintenanceTicket.MaintenanceStatus.OPEN,
-        )
-        log_audit_event(
-            actor=self.request.user,
-            action=AuditLog.AuditAction.DEFECT_LOGGED,
-            target=ticket,
-            request=self.request,
-            changes={
-                'ticket_number': ticket.ticket_number,
-                'laboratory': ticket.laboratory.code if ticket.laboratory else None,
-                'category': ticket.category,
-            },
-        )
+        try:
+            ticket = create_maintenance_ticket(
+                actor=self.request.user,
+                laboratory=cleaned['laboratory'],
+                category=cleaned['category'],
+                resource=cleaned.get('resource'),
+                title=cleaned['title'],
+                description=cleaned['description'],
+                request=self.request,
+            )
+        except ValidationError as exc:
+            _attach_validation_error(form, exc)
+            return self.form_invalid(form)
+
         messages.success(
             self.request,
             f'Lab problem report {ticket.ticket_number} submitted successfully.',
@@ -131,11 +150,17 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
                 Q(laboratory__in_charge=user) | Q(resource__laboratory__in_charge=user)
             )
 
-        lab_id = (self.request.GET.get('laboratory') or '').strip()
+        raw_lab = (self.request.GET.get('laboratory') or '').strip()
         status_filter = (self.request.GET.get('status') or '').strip()
         category_filter = (self.request.GET.get('category') or '').strip()
-        if lab_id:
-            queryset = queryset.filter(Q(laboratory_id=lab_id) | Q(resource__laboratory_id=lab_id))
+        self._invalid_lab_filter = False
+
+        if raw_lab:
+            lab_uuid = _parse_uuid(raw_lab)
+            if lab_uuid is None:
+                self._invalid_lab_filter = True
+                return queryset.none()
+            queryset = queryset.filter(Q(laboratory_id=lab_uuid) | Q(resource__laboratory_id=lab_uuid))
         if status_filter in MaintenanceTicket.MaintenanceStatus.values:
             queryset = queryset.filter(status=status_filter)
         if category_filter in MaintenanceTicket.ProblemCategory.values:
@@ -157,6 +182,7 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
             'selected_laboratory': (self.request.GET.get('laboratory') or '').strip(),
             'selected_status': (self.request.GET.get('status') or '').strip(),
             'selected_category': (self.request.GET.get('category') or '').strip(),
+            'invalid_laboratory': getattr(self, '_invalid_lab_filter', False),
         })
         return context
 
@@ -192,53 +218,53 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
         context = super().get_context_data(**kwargs)
         if 'form' not in context:
             context['form'] = ComplaintStatusUpdateForm(
+                current_status=self.object.status,
                 initial={
                     'status': self.object.status,
                     'resolution_remarks': self.object.resolution_remarks,
-                }
+                },
             )
+        context['is_terminal_status'] = is_terminal_ticket_status(self.object.status)
         return context
 
     def post(self, request, *args, **kwargs):
         self.object = self.get_object()
-        form = ComplaintStatusUpdateForm(request.POST)
+        previous_status = self.object.status
+        previous_remarks = (self.object.resolution_remarks or '').strip()
+
+        form = ComplaintStatusUpdateForm(request.POST, current_status=previous_status)
         if not form.is_valid():
             context = self.get_context_data(form=form)
             return self.render_to_response(context)
 
         new_status = form.cleaned_data['status']
         remarks = form.cleaned_data['resolution_remarks']
-        now = timezone.now()
 
-        self.object.status = new_status
-        self.object.resolution_remarks = remarks
-        self.object.updated_by = request.user
-        self.object.status_updated_at = now
-        if new_status == MaintenanceTicket.MaintenanceStatus.RESOLVED:
-            self.object.resolved_at = now
-        elif self.object.resolved_at is not None and new_status in (
-            MaintenanceTicket.MaintenanceStatus.OPEN,
-            MaintenanceTicket.MaintenanceStatus.IN_PROGRESS,
-        ):
-            self.object.resolved_at = None
-        self.object.save()
+        try:
+            updated = update_maintenance_ticket_status(
+                ticket=self.object,
+                actor=request.user,
+                status=new_status,
+                resolution_remarks=remarks,
+                request=request,
+            )
+        except ValidationError as exc:
+            _attach_validation_error(form, exc)
+            return self.render_to_response(self.get_context_data(form=form))
 
-        log_audit_event(
-            actor=request.user,
-            action=AuditLog.AuditAction.UPDATE,
-            target=self.object,
-            request=request,
-            changes={
-                'ticket_number': self.object.ticket_number,
-                'status': new_status,
-                'resolution_remarks': remarks,
-            },
-        )
-        messages.success(
-            request,
-            f'Complaint {self.object.ticket_number} updated to {self.object.get_status_display()}.',
-        )
-        return redirect('maintenance:ticket_detail', pk=self.object.pk)
+        if updated.status == previous_status and (updated.resolution_remarks or '').strip() == previous_remarks:
+            messages.info(request, f'No changes were made to complaint {updated.ticket_number}.')
+        elif updated.status == previous_status:
+            messages.success(
+                request,
+                f'Resolution remarks updated for complaint {updated.ticket_number}.',
+            )
+        else:
+            messages.success(
+                request,
+                f'Complaint {updated.ticket_number} updated to {updated.get_status_display()}.',
+            )
+        return redirect('maintenance:ticket_detail', pk=updated.pk)
 
 
 class FacultyComplaintListView(RoleRequiredMixin, ListView):

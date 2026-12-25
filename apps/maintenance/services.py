@@ -1,0 +1,310 @@
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+
+from apps.core.audit import log_audit_event
+from apps.core.models import AuditLog
+from apps.departments.models import Laboratory
+from apps.inventory.models import Resource
+from apps.maintenance.models import MaintenanceTicket
+from apps.users.models import User
+from apps.users.permissions import user_can_manage_laboratory
+
+_STATUS = MaintenanceTicket.MaintenanceStatus
+
+TERMINAL_TICKET_STATUSES = (
+    _STATUS.RESOLVED,
+    _STATUS.UNABLE_TO_RESOLVE,
+    _STATUS.SCRAPPED,
+)
+
+# Preserves the four existing UI statuses while allowing legacy non-terminal statuses
+# to progress forward and keeping terminal statuses closed (no reopen action).
+ALLOWED_TICKET_TRANSITIONS = {
+    _STATUS.OPEN: (
+        _STATUS.OPEN,
+        _STATUS.IN_PROGRESS,
+        _STATUS.RESOLVED,
+        _STATUS.UNABLE_TO_RESOLVE,
+    ),
+    _STATUS.IN_PROGRESS: (
+        _STATUS.IN_PROGRESS,
+        _STATUS.OPEN,
+        _STATUS.RESOLVED,
+        _STATUS.UNABLE_TO_RESOLVE,
+    ),
+    _STATUS.UNDER_DIAGNOSIS: (
+        _STATUS.UNDER_DIAGNOSIS,
+        _STATUS.IN_PROGRESS,
+        _STATUS.RESOLVED,
+        _STATUS.UNABLE_TO_RESOLVE,
+    ),
+    _STATUS.UNDER_REPAIR: (
+        _STATUS.UNDER_REPAIR,
+        _STATUS.IN_PROGRESS,
+        _STATUS.RESOLVED,
+        _STATUS.UNABLE_TO_RESOLVE,
+    ),
+    _STATUS.WAITING_PARTS: (
+        _STATUS.WAITING_PARTS,
+        _STATUS.IN_PROGRESS,
+        _STATUS.RESOLVED,
+        _STATUS.UNABLE_TO_RESOLVE,
+    ),
+    _STATUS.RESOLVED: (_STATUS.RESOLVED,),
+    _STATUS.UNABLE_TO_RESOLVE: (_STATUS.UNABLE_TO_RESOLVE,),
+    _STATUS.SCRAPPED: (_STATUS.SCRAPPED,),
+}
+
+
+def get_allowed_next_statuses(current_status: str) -> tuple[str, ...]:
+    """Return allowed destination statuses for the given MaintenanceTicket status."""
+    if current_status in ALLOWED_TICKET_TRANSITIONS:
+        return ALLOWED_TICKET_TRANSITIONS[current_status]
+    return (current_status,)
+
+
+def is_terminal_ticket_status(status: str) -> bool:
+    """Return True when the ticket status is terminal (no status transitions allowed)."""
+    return status in TERMINAL_TICKET_STATUSES
+
+
+def _is_active_authenticated_user(actor) -> bool:
+    return bool(
+        actor is not None
+        and getattr(actor, 'is_authenticated', False)
+        and getattr(actor, 'is_active', False)
+    )
+
+
+def _authorize_student_reporter(actor):
+    """Ensure actor is an active, non-superuser STUDENT account (Stage 6A scope)."""
+    if (
+        not _is_active_authenticated_user(actor)
+        or getattr(actor, 'is_superuser', False)
+        or getattr(actor, 'role', None) != User.Role.STUDENT
+    ):
+        raise PermissionDenied("Only active Student accounts can submit lab problem reports.")
+    return actor
+
+
+def _authorize_ticket_manager(actor, ticket: MaintenanceTicket):
+    """Ensure actor is an active ADMIN/superuser or assigned LAB_INCHARGE for the ticket's lab."""
+    if not _is_active_authenticated_user(actor):
+        raise PermissionDenied("Authentication is required to manage maintenance tickets.")
+
+    lab = ticket.laboratory or (ticket.resource.laboratory if ticket.resource else None)
+    if lab is None:
+        if not (getattr(actor, 'is_superuser', False) or getattr(actor, 'role', None) == User.Role.ADMIN):
+            raise PermissionDenied("You do not have permission to manage this complaint.")
+        return actor
+
+    if not user_can_manage_laboratory(actor, lab):
+        raise PermissionDenied("You are not assigned as the In-Charge for this laboratory.")
+    return actor
+
+
+def create_maintenance_ticket(
+    *,
+    actor,
+    laboratory: Laboratory,
+    category: str,
+    title: str,
+    description: str,
+    resource: Resource | None = None,
+    request=None,
+) -> MaintenanceTicket:
+    """
+    Atomically create an OPEN maintenance ticket and its DEFECT_LOGGED audit entry.
+
+    Revalidates active laboratory and optional resource/laboratory parity inside the transaction
+    so ticket rows and audit entries remain strictly consistent.
+    """
+    _authorize_student_reporter(actor)
+
+    if laboratory is None or not getattr(laboratory, 'pk', None):
+        raise ValidationError({'laboratory': "A valid laboratory is required."})
+
+    clean_title = (title or '').strip()
+    clean_description = (description or '').strip()
+    field_errors = {}
+
+    if not clean_title:
+        field_errors['title'] = "Please enter a problem title."
+    elif len(clean_title) > 200:
+        field_errors['title'] = "Problem title cannot exceed 200 characters."
+    if not clean_description:
+        field_errors['description'] = "Please describe the laboratory issue."
+    if category not in MaintenanceTicket.ProblemCategory.values:
+        field_errors['category'] = "Select a valid problem category."
+    if field_errors:
+        raise ValidationError(field_errors)
+
+    try:
+        with transaction.atomic():
+            fresh_lab = Laboratory.objects.filter(pk=laboratory.pk).first()
+            if fresh_lab is None or not fresh_lab.is_active:
+                raise ValidationError({'laboratory': "Selected laboratory is currently inactive."})
+
+            fresh_resource = None
+            if resource is not None:
+                if not getattr(resource, 'pk', None):
+                    raise ValidationError({'resource': "Selected equipment is invalid."})
+                fresh_resource = Resource.objects.filter(pk=resource.pk).first()
+                if fresh_resource is None:
+                    raise ValidationError({'resource': "Selected equipment could not be found."})
+                if fresh_resource.laboratory_id != fresh_lab.pk:
+                    raise ValidationError({
+                        'resource': "Selected equipment does not belong to the chosen laboratory."
+                    })
+
+            ticket = MaintenanceTicket(
+                laboratory=fresh_lab,
+                category=category,
+                resource=fresh_resource,
+                reported_by=actor,
+                title=clean_title,
+                description=clean_description,
+                status=_STATUS.OPEN,
+            )
+            ticket.full_clean(exclude=['ticket_number'])
+            ticket.save()
+
+            log_audit_event(
+                actor=actor,
+                action=AuditLog.AuditAction.DEFECT_LOGGED,
+                target=ticket,
+                request=request,
+                changes={
+                    'event': 'maintenance_ticket_created',
+                    'ticket_number': ticket.ticket_number,
+                    'laboratory': fresh_lab.code,
+                    'category': ticket.category,
+                    'status': ticket.status,
+                },
+            )
+    except IntegrityError as exc:
+        raise ValidationError(
+            "Unable to submit the complaint due to a database constraint conflict. Please try again."
+        ) from exc
+
+    return ticket
+
+
+def update_maintenance_ticket_status(
+    *,
+    ticket: MaintenanceTicket,
+    actor,
+    status: str,
+    resolution_remarks: str = '',
+    request=None,
+) -> MaintenanceTicket:
+    """
+    Atomically update a maintenance ticket's status and/or resolution remarks with audit logging.
+
+    - Locks the ticket row with select_for_update(of=('self',)).
+    - Enforces ALLOWED_TICKET_TRANSITIONS (terminal statuses allow remarks-only updates).
+    - Remarks-only updates do not alter status_updated_at or resolved_at.
+    - Identical no-op updates perform no database write and create no audit entry.
+    """
+    if ticket is None or not getattr(ticket, 'pk', None):
+        raise ValidationError("A saved maintenance ticket is required.")
+    if not _is_active_authenticated_user(actor):
+        raise PermissionDenied("Authentication is required to manage maintenance tickets.")
+    if status not in _STATUS.values:
+        raise ValidationError({'status': "Select a valid maintenance ticket status."})
+
+    clean_remarks = (resolution_remarks or '').strip()
+
+    with transaction.atomic():
+        locked = (
+            MaintenanceTicket.objects.select_for_update(of=('self',))
+            .select_related('laboratory', 'resource', 'resource__laboratory')
+            .get(pk=ticket.pk)
+        )
+        _authorize_ticket_manager(actor, locked)
+
+        previous_status = locked.status
+        previous_remarks = (locked.resolution_remarks or '').strip()
+        allowed_next = get_allowed_next_statuses(previous_status)
+        if status not in allowed_next:
+            raise ValidationError({
+                'status': (
+                    f"Cannot change ticket status from {locked.get_status_display()} "
+                    f"to {_STATUS(status).label}."
+                )
+            })
+
+        status_changed = status != previous_status
+        remarks_changed = clean_remarks != previous_remarks
+        if not status_changed and not remarks_changed:
+            return locked
+
+        if (
+            status_changed
+            and status in (_STATUS.RESOLVED, _STATUS.UNABLE_TO_RESOLVE)
+            and not clean_remarks
+        ):
+            raise ValidationError({
+                'resolution_remarks': (
+                    f"Resolution remarks are required when marking a ticket as "
+                    f"{_STATUS(status).label}."
+                )
+            })
+
+        if (
+            not status_changed
+            and is_terminal_ticket_status(previous_status)
+            and not clean_remarks
+        ):
+            raise ValidationError({
+                'resolution_remarks': (
+                    f"Resolution remarks cannot be cleared on a terminal ticket "
+                    f"({locked.get_status_display()})."
+                )
+            })
+
+        update_fields = ['updated_by', 'updated_at']
+        locked.updated_by = actor
+        if remarks_changed:
+            locked.resolution_remarks = clean_remarks
+            update_fields.append('resolution_remarks')
+        if status_changed:
+            now = timezone.now()
+            locked.status = status
+            locked.status_updated_at = now
+            update_fields.extend(['status', 'status_updated_at'])
+            if status == _STATUS.RESOLVED:
+                locked.resolved_at = now
+                update_fields.append('resolved_at')
+
+        locked.save(update_fields=update_fields)
+
+        changes = {
+            'event': 'maintenance_ticket_updated',
+            'ticket_number': locked.ticket_number,
+            'previous_status': previous_status,
+            'new_status': locked.status,
+            'remarks_changed': remarks_changed,
+        }
+        if remarks_changed:
+            changes['resolution_remarks'] = clean_remarks
+
+        log_audit_event(
+            actor=actor,
+            action=AuditLog.AuditAction.UPDATE,
+            target=locked,
+            request=request,
+            changes=changes,
+        )
+
+    for field_name in (
+        'status',
+        'resolution_remarks',
+        'updated_by',
+        'updated_at',
+        'status_updated_at',
+        'resolved_at',
+    ):
+        setattr(ticket, field_name, getattr(locked, field_name))
+    return locked
