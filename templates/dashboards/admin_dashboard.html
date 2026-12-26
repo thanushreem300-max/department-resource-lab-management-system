@@ -142,7 +142,7 @@
                                 <td class="fw-semibold text-navy">{{ entry.actor.university_id|default:"System" }}</td>
                                 <td><span class="badge bg-secondary badge-status">{{ entry.get_action_display }}</span></td>
                                 <td class="small">{{ entry.target_repr }}</td>
-                                <td class="small text-muted">{{ entry.ip_address|default:"&mdash;" }}</td>
+                                <td class="small text-muted">{{ entry.ip_address|default:"—" }}</td>
                             </tr>
                         {% empty %}
                             <tr>

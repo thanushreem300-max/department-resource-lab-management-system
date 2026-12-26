@@ -52,7 +52,12 @@
                     <dd class="col-sm-8 mb-2">{{ ticket.description }}</dd>
 
                     <dt class="col-sm-4 text-muted mb-2">Resolution Remarks</dt>
-                    <dd class="col-sm-8 mb-2">{{ ticket.resolution_remarks|default:"&mdash;" }}</dd>
+                    <dd class="col-sm-8 mb-2">{{ ticket.resolution_remarks|default:"—" }}</dd>
+
+                    {% if ticket.resolved_at %}
+                        <dt class="col-sm-4 text-muted mb-2">Resolved On</dt>
+                        <dd class="col-sm-8 mb-2">{{ ticket.resolved_at|date:"d M Y, H:i" }}</dd>
+                    {% endif %}
 
                     <dt class="col-sm-4 text-muted mb-0">Last Updated</dt>
                     <dd class="col-sm-8 text-muted mb-0">

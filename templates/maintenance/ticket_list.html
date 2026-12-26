@@ -122,7 +122,7 @@
                                 <span class="badge bg-warning text-dark badge-status">{{ ticket.get_status_display }}</span>
                             {% endif %}
                         </td>
-                        <td class="small text-muted">{{ ticket.resolution_remarks|default:"&mdash;"|truncatechars:45 }}</td>
+                        <td class="small text-muted">{{ ticket.resolution_remarks|default:"—"|truncatechars:45 }}</td>
                         <td class="small text-muted">
                             {% if ticket.updated_by %}
                                 {{ ticket.updated_by.get_full_name|default:ticket.updated_by.username }}
@@ -131,7 +131,7 @@
                         </td>
                         <td class="text-end">
                             <a href="{% url 'maintenance:ticket_detail' ticket.pk %}" class="btn btn-sm btn-outline-dark">
-                                {% if user.is_lab_incharge %}Manage{% else %}View{% endif %}
+                                {% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}Manage{% else %}View{% endif %}
                             </a>
                         </td>
                     </tr>

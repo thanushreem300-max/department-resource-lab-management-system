@@ -58,6 +58,11 @@
         <dt class="col-sm-3 text-muted mb-2">Resolution Remarks</dt>
         <dd class="col-sm-9 fw-semibold text-navy mb-2">{{ complaint.resolution_remarks|default:"Pending review by Lab In-Charge." }}</dd>
 
+        {% if complaint.resolved_at %}
+            <dt class="col-sm-3 text-muted mb-2">Resolved On</dt>
+            <dd class="col-sm-9 mb-2">{{ complaint.resolved_at|date:"d M Y, H:i" }}</dd>
+        {% endif %}
+
         <dt class="col-sm-3 text-muted mb-0">Last Updated</dt>
         <dd class="col-sm-9 text-muted mb-0">
             {% if complaint.updated_by %}

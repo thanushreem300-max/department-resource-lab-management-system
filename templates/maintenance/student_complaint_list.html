@@ -56,7 +56,7 @@
                                 <span class="badge bg-warning text-dark badge-status">{{ item.get_status_display }}</span>
                             {% endif %}
                         </td>
-                        <td class="small text-muted">{{ item.resolution_remarks|default:"&mdash;"|truncatechars:45 }}</td>
+                        <td class="small text-muted">{{ item.resolution_remarks|default:"—"|truncatechars:45 }}</td>
                         <td class="small text-muted">{{ item.created_at|date:"d M Y, H:i" }}</td>
                         <td class="text-end">
                             <a href="{% url 'maintenance:student_detail' item.pk %}" class="btn btn-sm btn-outline-dark">View</a>

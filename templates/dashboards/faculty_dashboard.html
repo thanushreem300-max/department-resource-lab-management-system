@@ -94,7 +94,7 @@
                         {% for item in relevant_complaints %}
                             <tr>
                                 <td class="fw-semibold text-navy small">{{ item.ticket_number }}</td>
-                                <td class="small">{{ item.laboratory.name|default:"&mdash;" }}</td>
+                                <td class="small">{{ item.laboratory.name|default:"—" }}</td>
                                 <td class="small">{{ item.get_category_display }}</td>
                                 <td class="small">{{ item.title }}</td>
                                 <td><span class="badge bg-secondary badge-status">{{ item.get_status_display }}</span></td>

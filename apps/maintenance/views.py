@@ -7,11 +7,12 @@ from django.shortcuts import redirect
 from django.urls import reverse_lazy
 from django.views.generic import DetailView, FormView, ListView
 
-from apps.departments.models import Department, Laboratory
+from apps.departments.models import Laboratory
 from apps.inventory.models import Resource
 from apps.maintenance.forms import ComplaintStatusUpdateForm, StudentProblemReportForm
 from apps.maintenance.models import MaintenanceTicket
 from apps.maintenance.services import (
+    TERMINAL_TICKET_STATUSES,
     create_maintenance_ticket,
     is_terminal_ticket_status,
     update_maintenance_ticket_status,
@@ -276,7 +277,7 @@ class FacultyComplaintListView(RoleRequiredMixin, ListView):
     context_object_name = 'complaints'
 
     def _get_department_labs(self):
-        dept = self.request.user.department or Department.objects.filter(code__iexact='AIML').first()
+        dept = self.request.user.department
         if not dept:
             return Laboratory.objects.none()
         return Laboratory.objects.filter(department=dept, is_active=True).select_related('in_charge')
@@ -293,5 +294,24 @@ class FacultyComplaintListView(RoleRequiredMixin, ListView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context['department_labs'] = self._get_department_labs().order_by('room_number', 'code')
+        labs = list(self._get_department_labs().order_by('room_number', 'code'))
+        open_counts = {}
+        if labs:
+            lab_ids = [lab.pk for lab in labs]
+            lab_id_set = set(lab_ids)
+            open_ticket_labs = (
+                MaintenanceTicket.objects.filter(
+                    Q(laboratory_id__in=lab_ids) | Q(resource__laboratory_id__in=lab_ids)
+                )
+                .exclude(status__in=TERMINAL_TICKET_STATUSES)
+                .values_list('id', 'laboratory_id', 'resource__laboratory_id')
+                .distinct()
+            )
+            for _ticket_id, direct_lab_id, resource_lab_id in open_ticket_labs:
+                target_lab_id = direct_lab_id or resource_lab_id
+                if target_lab_id in lab_id_set:
+                    open_counts[target_lab_id] = open_counts.get(target_lab_id, 0) + 1
+        for lab in labs:
+            lab.open_tickets_count = open_counts.get(lab.pk, 0)
+        context['department_labs'] = labs
         return context

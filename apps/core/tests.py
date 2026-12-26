@@ -1,7 +1,9 @@
 from django.test import TestCase
 from django.urls import reverse
 
-from apps.departments.models import Department
+from apps.departments.models import Department, Laboratory
+from apps.maintenance.models import MaintenanceTicket
+from apps.maintenance.services import TERMINAL_TICKET_STATUSES
 from apps.users.models import User
 
 
@@ -85,3 +87,234 @@ class DashboardRoutingTests(TestCase):
         resp = self.client.get(reverse('core:student_dashboard'))
         self.assertEqual(resp.status_code, 200)
         self.assertContains(resp, 'Artificial Intelligence &amp; Machine Learning')
+
+
+class FacultyDepartmentScopingTests(TestCase):
+    def setUp(self):
+        self.dept_aiml = Department.objects.create(
+            name='Artificial Intelligence & Machine Learning',
+            code='AIML',
+        )
+        self.dept_cse = Department.objects.create(
+            name='Computer Science & Engineering',
+            code='CSE',
+        )
+        self.lab_aiml = Laboratory.objects.create(
+            department=self.dept_aiml,
+            name='John McCarthy Laboratory',
+            code='AIML-LAB-721A',
+            building='Block A',
+            room_number='721A',
+            seating_capacity=30,
+            total_workstations=30,
+            is_active=True,
+        )
+        self.lab_cse = Laboratory.objects.create(
+            department=self.dept_cse,
+            name='Alan Kay Laboratory',
+            code='CSE-LAB-301',
+            building='Block B',
+            room_number='301',
+            seating_capacity=30,
+            total_workstations=30,
+            is_active=True,
+        )
+        self.student = User.objects.create_user(
+            username='core_sc_student',
+            email='core_sc_student@college.edu',
+            university_id='1BI22AI501',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.faculty_no_dept = User.objects.create_user(
+            username='core_sc_fac_none',
+            email='core_sc_fac_none@college.edu',
+            university_id='FAC-SC-NONE',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=None,
+            must_change_password=False,
+        )
+        self.faculty_aiml = User.objects.create_user(
+            username='core_sc_fac_aiml',
+            email='core_sc_fac_aiml@college.edu',
+            university_id='FAC-SC-AIML',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.faculty_cse = User.objects.create_user(
+            username='core_sc_fac_cse',
+            email='core_sc_fac_cse@college.edu',
+            university_id='FAC-SC-CSE',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept_cse,
+            must_change_password=False,
+        )
+        self.incharge_aiml = User.objects.create_user(
+            username='core_sc_incharge',
+            email='core_sc_incharge@college.edu',
+            university_id='STF-SC-AIML',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_aiml,
+            must_change_password=False,
+        )
+        self.lab_aiml.in_charge = self.incharge_aiml
+        self.lab_aiml.save(update_fields=['in_charge'])
+        self.admin = User.objects.create_user(
+            username='core_sc_admin',
+            email='core_sc_admin@college.edu',
+            university_id='ADM-SC-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            must_change_password=False,
+        )
+
+        self.aiml_open = MaintenanceTicket.objects.create(
+            laboratory=self.lab_aiml,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            reported_by=self.student,
+            title='AIML Open AC Issue',
+            description='Not cooling.',
+            status=MaintenanceTicket.MaintenanceStatus.OPEN,
+        )
+        self.aiml_resolved = MaintenanceTicket.objects.create(
+            laboratory=self.lab_aiml,
+            category=MaintenanceTicket.ProblemCategory.PROJECTOR,
+            reported_by=self.student,
+            title='AIML Resolved Projector Issue',
+            description='Replaced HDMI cable.',
+            status=MaintenanceTicket.MaintenanceStatus.RESOLVED,
+            resolution_remarks='Replaced cable.',
+        )
+        self.aiml_unable = MaintenanceTicket.objects.create(
+            laboratory=self.lab_aiml,
+            category=MaintenanceTicket.ProblemCategory.INTERNET_WIFI,
+            reported_by=self.student,
+            title='AIML Unable Wi-Fi Issue',
+            description='ISP outage.',
+            status=MaintenanceTicket.MaintenanceStatus.UNABLE_TO_RESOLVE,
+            resolution_remarks='External outage.',
+        )
+        self.aiml_scrapped = MaintenanceTicket.objects.create(
+            laboratory=self.lab_aiml,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            reported_by=self.student,
+            title='AIML Scrapped Asset',
+            description='Board failed.',
+            status=MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+            resolution_remarks='Scrapped.',
+        )
+        self.cse_open = MaintenanceTicket.objects.create(
+            laboratory=self.lab_cse,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            reported_by=self.student,
+            title='CSE Open AC Issue',
+            description='Remote missing.',
+            status=MaintenanceTicket.MaintenanceStatus.IN_PROGRESS,
+        )
+
+    def test_faculty_without_department_sees_no_department_data_on_dashboard(self):
+        self.client.force_login(self.faculty_no_dept)
+        resp = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(list(resp.context['department_labs']), [])
+        self.assertEqual(resp.context['department_labs_count'], 0)
+        self.assertEqual(list(resp.context['relevant_complaints']), [])
+        self.assertEqual(resp.context['open_complaints_count'], 0)
+        self.assertEqual(resp.context['total_complaints_count'], 0)
+        self.assertNotContains(resp, self.lab_aiml.name)
+        self.assertNotContains(resp, self.aiml_open.ticket_number)
+        self.assertNotContains(resp, self.cse_open.ticket_number)
+
+    def test_faculty_with_department_sees_only_own_department_dashboard_data(self):
+        self.client.force_login(self.faculty_aiml)
+        aiml_resp = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(aiml_resp.status_code, 200)
+        self.assertEqual([lab.pk for lab in aiml_resp.context['department_labs']], [self.lab_aiml.pk])
+        self.assertEqual(aiml_resp.context['department_labs_count'], 1)
+        self.assertEqual(aiml_resp.context['open_complaints_count'], 1)
+        self.assertEqual(aiml_resp.context['total_complaints_count'], 4)
+        self.assertContains(aiml_resp, self.aiml_open.ticket_number)
+        self.assertNotContains(aiml_resp, self.cse_open.ticket_number)
+        self.assertNotContains(aiml_resp, self.lab_cse.name)
+
+        self.client.force_login(self.faculty_cse)
+        cse_resp = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(cse_resp.status_code, 200)
+        self.assertEqual([lab.pk for lab in cse_resp.context['department_labs']], [self.lab_cse.pk])
+        self.assertEqual(cse_resp.context['department_labs_count'], 1)
+        self.assertEqual(cse_resp.context['open_complaints_count'], 1)
+        self.assertEqual(cse_resp.context['total_complaints_count'], 1)
+        self.assertContains(cse_resp, self.cse_open.ticket_number)
+        self.assertNotContains(cse_resp, self.aiml_open.ticket_number)
+        self.assertNotContains(cse_resp, self.lab_aiml.name)
+
+    def test_dashboards_reuse_terminal_ticket_statuses_for_open_counts(self):
+        self.assertEqual(
+            set(TERMINAL_TICKET_STATUSES),
+            {
+                MaintenanceTicket.MaintenanceStatus.RESOLVED,
+                MaintenanceTicket.MaintenanceStatus.UNABLE_TO_RESOLVE,
+                MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+            },
+        )
+
+        self.client.force_login(self.student)
+        s_resp = self.client.get(reverse('core:student_dashboard'))
+        self.assertEqual(s_resp.context['open_complaints_count'], 2)
+        self.assertEqual(s_resp.context['resolved_complaints_count'], 1)
+        self.assertEqual(s_resp.context['total_complaints_count'], 5)
+
+        self.client.force_login(self.incharge_aiml)
+        ic_resp = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(ic_resp.context['open_tickets_count'], 1)
+
+        self.client.force_login(self.admin)
+        a_resp = self.client.get(reverse('core:admin_dashboard'))
+        self.assertEqual(a_resp.context['open_tickets_count'], 2)
+        self.assertEqual(a_resp.context['total_tickets_count'], 5)
+
+    def test_lab_incharge_dashboard_renders_open_tickets_and_protects_privacy(self):
+        self.client.force_login(self.incharge_aiml)
+        resp = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Open Maintenance Tickets')
+        self.assertContains(resp, self.aiml_open.ticket_number)
+        self.assertContains(resp, self.aiml_open.title)
+        self.assertContains(resp, self.lab_aiml.name)
+        self.assertContains(resp, reverse('maintenance:ticket_detail', args=[self.aiml_open.pk]))
+        self.assertContains(resp, reverse('maintenance:ticket_list'))
+        self.assertContains(resp, 'View All (1)')
+        self.assertContains(resp, 'Manage')
+
+        # Terminal tickets and unassigned-lab tickets are excluded
+        for excluded in (self.aiml_resolved, self.aiml_unable, self.aiml_scrapped, self.cse_open):
+            self.assertNotContains(resp, excluded.ticket_number)
+            self.assertNotContains(resp, excluded.title)
+
+        # Reporter USN and email are not exposed on the Lab In-Charge dashboard
+        self.assertNotContains(resp, self.student.university_id)
+        self.assertNotContains(resp, self.student.email)
+
+    def test_lab_incharge_dashboard_open_tickets_empty_state(self):
+        incharge_empty = User.objects.create_user(
+            username='core_sc_ic_empty',
+            email='core_sc_ic_empty@college.edu',
+            university_id='STF-SC-EMPTY',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_cse,
+            must_change_password=False,
+        )
+        self.client.force_login(incharge_empty)
+        resp = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Open Maintenance Tickets')
+        self.assertContains(resp, 'View All (0)')
+        self.assertContains(resp, 'No open maintenance tickets for your assigned laboratories.')

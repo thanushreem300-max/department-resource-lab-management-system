@@ -7,14 +7,9 @@ from apps.core.models import AuditLog
 from apps.departments.models import Department, LabReservation, Laboratory
 from apps.inventory.models import ConsumableItem, Resource
 from apps.maintenance.models import MaintenanceTicket
+from apps.maintenance.services import TERMINAL_TICKET_STATUSES
 from apps.users.models import User
 from apps.users.permissions import RoleRequiredMixin
-
-TERMINAL_TICKET_STATUSES = [
-    MaintenanceTicket.MaintenanceStatus.RESOLVED,
-    MaintenanceTicket.MaintenanceStatus.UNABLE_TO_RESOLVE,
-    MaintenanceTicket.MaintenanceStatus.SCRAPPED,
-]
 
 
 def home_view(request):
@@ -83,7 +78,7 @@ class FacultyDashboardView(RoleRequiredMixin, TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         user = self.request.user
-        target_dept = user.department or Department.objects.filter(code__iexact='AIML').first()
+        target_dept = user.department
         department_labs = (
             Laboratory.objects.filter(department=target_dept, is_active=True)
             .select_related('in_charge')

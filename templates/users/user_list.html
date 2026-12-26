@@ -55,7 +55,7 @@
                         <td>{{ account.get_full_name|default:account.username }}</td>
                         <td class="text-muted small">{{ account.email }}</td>
                         <td><span class="badge drlms-navy-badge">{{ account.get_role_display }}</span></td>
-                        <td>{{ account.department.code|default:"&mdash;" }}</td>
+                        <td>{{ account.department.code|default:"—" }}</td>
                         <td>
                             {% if account.is_active %}
                                 <span class="badge bg-success badge-status">Active</span>

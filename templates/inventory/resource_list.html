@@ -90,8 +90,8 @@
                             <small class="text-muted">{{ item.asset_tag }}</small>
                         </td>
                         <td class="small">{{ item.category.name }}</td>
-                        <td class="small">{{ item.brand|default:"&mdash;" }}</td>
-                        <td class="small">{{ item.model_number|default:"&mdash;" }}</td>
+                        <td class="small">{{ item.brand|default:"—" }}</td>
+                        <td class="small">{{ item.model_number|default:"—" }}</td>
                         <td class="small text-muted">{{ item.specifications_display }}</td>
                         <td class="small">
                             <div class="fw-semibold text-navy">{{ item.laboratory.name }}</div>
@@ -150,12 +150,12 @@
                 {% for sw in installed_software_list %}
                     <tr>
                         <td class="fw-semibold text-navy">{{ sw.name }}</td>
-                        <td class="small">{{ sw.version|default:"&mdash;" }}</td>
+                        <td class="small">{{ sw.version|default:"—" }}</td>
                         <td class="small">{{ sw.laboratory_name }} (Room {{ sw.laboratory_room }})</td>
                         {% if can_view_software_licensing %}
-                            <td class="small">{{ sw.license_type|default:"&mdash;" }}</td>
+                            <td class="small">{{ sw.license_type|default:"—" }}</td>
                         {% endif %}
-                        <td class="small text-muted">{{ sw.notes|default:"&mdash;" }}</td>
+                        <td class="small text-muted">{{ sw.notes|default:"—" }}</td>
                     </tr>
                 {% empty %}
                     <tr>
