@@ -150,6 +150,7 @@ class MaintenanceTicketAdminForm(forms.ModelForm):
 class RepairHistoryInline(admin.TabularInline):
     model = RepairHistory
     extra = 0
+    readonly_fields = ('total_cost',)
 
     def has_view_permission(self, request, obj=None):
         return _is_authorized_admin(request.user)
@@ -301,3 +302,4 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
 class RepairHistoryAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
     list_display = ('ticket', 'repair_type', 'technician_name', 'total_cost', 'completion_date', 'verified_by')
     list_filter = ('repair_type', 'completion_date')
+    readonly_fields = ('total_cost',)

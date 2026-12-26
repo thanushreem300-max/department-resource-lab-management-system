@@ -11,6 +11,7 @@ from apps.users.models import User
 from apps.users.permissions import user_can_manage_laboratory
 
 _STATUS = MaintenanceTicket.MaintenanceStatus
+_MAX_TICKET_NUMBER_RETRIES = 3
 
 TERMINAL_TICKET_STATUSES = (
     _STATUS.RESOLVED,
@@ -104,6 +105,20 @@ def _authorize_ticket_manager(actor, ticket: MaintenanceTicket):
     return actor
 
 
+def _is_ticket_number_collision(exc: IntegrityError) -> bool:
+    """Return True only when IntegrityError represents a ticket_number uniqueness collision."""
+    cause = getattr(exc, '__cause__', None)
+    diag = getattr(cause, 'diag', None)
+    constraint_name = (getattr(diag, 'constraint_name', '') or '').lower()
+    pgcode = getattr(cause, 'pgcode', None)
+    if pgcode == '23505' and 'ticket_number' in constraint_name:
+        return True
+    error_text = str(exc).lower()
+    return 'ticket_number' in error_text and (
+        'unique' in error_text or 'duplicate key' in error_text
+    )
+
+
 def create_maintenance_ticket(
     *,
     actor,
@@ -140,55 +155,57 @@ def create_maintenance_ticket(
     if field_errors:
         raise ValidationError(field_errors)
 
-    try:
-        with transaction.atomic():
-            fresh_lab = Laboratory.objects.filter(pk=laboratory.pk).first()
-            if fresh_lab is None or not fresh_lab.is_active:
-                raise ValidationError({'laboratory': "Selected laboratory is currently inactive."})
+    for attempt in range(1, _MAX_TICKET_NUMBER_RETRIES + 1):
+        try:
+            with transaction.atomic():
+                fresh_lab = Laboratory.objects.filter(pk=laboratory.pk).first()
+                if fresh_lab is None or not fresh_lab.is_active:
+                    raise ValidationError({'laboratory': "Selected laboratory is currently inactive."})
 
-            fresh_resource = None
-            if resource is not None:
-                if not getattr(resource, 'pk', None):
-                    raise ValidationError({'resource': "Selected equipment is invalid."})
-                fresh_resource = Resource.objects.filter(pk=resource.pk).first()
-                if fresh_resource is None:
-                    raise ValidationError({'resource': "Selected equipment could not be found."})
-                if fresh_resource.laboratory_id != fresh_lab.pk:
-                    raise ValidationError({
-                        'resource': "Selected equipment does not belong to the chosen laboratory."
-                    })
+                fresh_resource = None
+                if resource is not None:
+                    if not getattr(resource, 'pk', None):
+                        raise ValidationError({'resource': "Selected equipment is invalid."})
+                    fresh_resource = Resource.objects.filter(pk=resource.pk).first()
+                    if fresh_resource is None:
+                        raise ValidationError({'resource': "Selected equipment could not be found."})
+                    if fresh_resource.laboratory_id != fresh_lab.pk:
+                        raise ValidationError({
+                            'resource': "Selected equipment does not belong to the chosen laboratory."
+                        })
 
-            ticket = MaintenanceTicket(
-                laboratory=fresh_lab,
-                category=category,
-                resource=fresh_resource,
-                reported_by=actor,
-                title=clean_title,
-                description=clean_description,
-                status=_STATUS.OPEN,
-            )
-            ticket.full_clean(exclude=['ticket_number'])
-            ticket.save()
+                ticket = MaintenanceTicket(
+                    laboratory=fresh_lab,
+                    category=category,
+                    resource=fresh_resource,
+                    reported_by=actor,
+                    title=clean_title,
+                    description=clean_description,
+                    status=_STATUS.OPEN,
+                )
+                ticket.full_clean(exclude=['ticket_number'])
+                ticket.save()
 
-            log_audit_event(
-                actor=actor,
-                action=AuditLog.AuditAction.DEFECT_LOGGED,
-                target=ticket,
-                request=request,
-                changes={
-                    'event': 'maintenance_ticket_created',
-                    'ticket_number': ticket.ticket_number,
-                    'laboratory': fresh_lab.code,
-                    'category': ticket.category,
-                    'status': ticket.status,
-                },
-            )
-    except IntegrityError as exc:
-        raise ValidationError(
-            "Unable to submit the complaint due to a database constraint conflict. Please try again."
-        ) from exc
-
-    return ticket
+                log_audit_event(
+                    actor=actor,
+                    action=AuditLog.AuditAction.DEFECT_LOGGED,
+                    target=ticket,
+                    request=request,
+                    changes={
+                        'event': 'maintenance_ticket_created',
+                        'ticket_number': ticket.ticket_number,
+                        'laboratory': fresh_lab.code,
+                        'category': ticket.category,
+                        'status': ticket.status,
+                    },
+                )
+            return ticket
+        except IntegrityError as exc:
+            if _is_ticket_number_collision(exc) and attempt < _MAX_TICKET_NUMBER_RETRIES:
+                continue
+            raise ValidationError(
+                "Unable to submit the complaint due to a database constraint conflict. Please try again."
+            ) from exc
 
 
 def update_maintenance_ticket_status(

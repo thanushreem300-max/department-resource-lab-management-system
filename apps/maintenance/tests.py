@@ -1,11 +1,15 @@
 from unittest.mock import patch
 
+from decimal import Decimal
 import datetime
+from types import SimpleNamespace
 
 from django.contrib import admin
 from django.contrib.auth.models import AnonymousUser, Permission
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.management import call_command
+from django.db import IntegrityError, transaction
+from django.db.models.deletion import ProtectedError
 from django.template.loader import render_to_string
 from django.test import RequestFactory, TestCase
 from django.urls import reverse
@@ -21,6 +25,7 @@ from apps.maintenance.admin import (
 from apps.maintenance.models import MaintenanceTicket, RepairHistory
 from apps.maintenance.services import (
     TERMINAL_TICKET_STATUSES,
+    _is_ticket_number_collision,
     create_maintenance_ticket,
     get_allowed_next_statuses,
     update_maintenance_ticket_status,
@@ -1650,18 +1655,8 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertContains(fac_multi, '>Active<')
         self.assertNotContains(fac_multi, '&amp;mdash;')
 
-        # Also verify orphan ticket with no laboratory displays Unicode em dash (no &amp;mdash;)
-        orphan = MaintenanceTicket.objects.create(
-            laboratory=None,
-            resource=None,
-            category=MaintenanceTicket.ProblemCategory.OTHER_FACILITIES,
-            reported_by=self.student_one,
-            title='Orphan Ticket',
-            description='No lab attached.',
-            status=MaintenanceTicket.MaintenanceStatus.OPEN,
-        )
-
-        # ticket_list: Lab In-Charge, Admin, and superuser all see "Manage"; no &amp;mdash;
+        # res_only (laboratory=None, resource=res_a) satisfies chk_mnt_lab_or_resource_req
+        # and still verifies missing laboratory + empty remarks render Unicode em dash (no &amp;mdash;)
         ticket_list_url = reverse('maintenance:ticket_list')
         for manager in (self.incharge_a, self.admin, self.superuser):
             self.client.force_login(manager)
@@ -1697,7 +1692,7 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         s_dash = self.client.get(reverse('core:student_dashboard'))
         self.assertNotContains(s_dash, '&amp;mdash;')
         self.assertContains(s_dash, '—')
-        self.assertContains(s_dash, orphan.ticket_number)
+        self.assertContains(s_dash, res_only.ticket_number)
 
         self.client.force_login(self.faculty)
         f_dash = self.client.get(reverse('core:faculty_dashboard'))
@@ -1762,3 +1757,392 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertContains(s_res, 'Resolved On')
         self.assertContains(s_res, expected_ts)
         self.assertContains(s_res, 'Last Updated')
+
+    def test_stage_6b2a_protect_constraints_and_orphan_rejection(self):
+        ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.PROJECTOR,
+            resource=self.res_a,
+            title='Protect FK Test',
+            description='Testing PROTECT constraints.',
+        )
+        repair = RepairHistory.objects.create(
+            ticket=ticket,
+            action_taken='Replaced lamp',
+            repair_type=RepairHistory.RepairType.INTERNAL,
+            technician_name='Tech One',
+            labor_cost=Decimal('150.00'),
+            parts_cost=Decimal('350.00'),
+            completion_date=datetime.date.today(),
+            verified_by=self.incharge_a,
+        )
+
+        # Deleting a Resource linked to a MaintenanceTicket is blocked
+        with self.assertRaises(ProtectedError):
+            self.res_a.delete()
+        self.assertTrue(Resource.objects.filter(pk=self.res_a.pk).exists())
+        self.assertTrue(MaintenanceTicket.objects.filter(pk=ticket.pk).exists())
+        self.assertTrue(RepairHistory.objects.filter(pk=repair.pk).exists())
+
+        # Deleting a MaintenanceTicket linked to a RepairHistory is blocked
+        with self.assertRaises(ProtectedError):
+            ticket.delete()
+        self.assertTrue(MaintenanceTicket.objects.filter(pk=ticket.pk).exists())
+        self.assertTrue(RepairHistory.objects.filter(pk=repair.pk).exists())
+
+        # Admin ticket delete also fails closed and rolls back DELETE audit log
+        self.client.force_login(self.superuser)
+        audit_before = AuditLog.objects.filter(
+            target_model='MaintenanceTicket',
+            target_object_id=str(ticket.pk),
+            action=AuditLog.AuditAction.DELETE,
+        ).count()
+        admin_req = RequestFactory().post('/admin/')
+        admin_req.user = self.superuser
+        with self.assertRaises(ProtectedError):
+            admin.site._registry[MaintenanceTicket].delete_model(admin_req, ticket)
+        self.assertTrue(MaintenanceTicket.objects.filter(pk=ticket.pk).exists())
+        self.assertTrue(RepairHistory.objects.filter(pk=repair.pk).exists())
+        self.assertEqual(
+            AuditLog.objects.filter(
+                target_model='MaintenanceTicket',
+                target_object_id=str(ticket.pk),
+                action=AuditLog.AuditAction.DELETE,
+            ).count(),
+            audit_before,
+        )
+
+        # Orphan ticket (laboratory=None, resource=None) rejected by model clean() AND DB constraint
+        orphan = MaintenanceTicket(
+            laboratory=None,
+            resource=None,
+            category=MaintenanceTicket.ProblemCategory.OTHER_FACILITIES,
+            reported_by=self.student_one,
+            title='Orphan',
+            description='Missing lab and resource.',
+            status=MaintenanceTicket.MaintenanceStatus.OPEN,
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            orphan.full_clean(exclude=['ticket_number'])
+        self.assertIn('laboratory', ctx.exception.message_dict)
+
+        orphan.ticket_number = 'MNT-ORPHAN-001'
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                MaintenanceTicket.objects.bulk_create([orphan])
+
+        # Ticket number uniqueness remains strictly enforced (unique=True)
+        dup = MaintenanceTicket(
+            ticket_number=ticket.ticket_number,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            reported_by=self.student_one,
+            title='Duplicate Ticket Number',
+            description='Should fail uniqueness.',
+            status=MaintenanceTicket.MaintenanceStatus.OPEN,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                MaintenanceTicket.objects.bulk_create([dup])
+
+    def test_stage_6b2a_repair_history_costs_verifier_and_admin_readonly(self):
+        ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            title='Repair Validation Ticket',
+            description='Testing costs and verifiers.',
+        )
+
+        # Valid LAB_INCHARGE (including unassigned lab_b manager), ADMIN, and superuser accepted
+        for idx, verifier in enumerate((self.incharge_a, self.incharge_b, self.admin, self.superuser), start=1):
+            rec = RepairHistory.objects.create(
+                ticket=ticket,
+                action_taken=f'Action {idx}',
+                repair_type=RepairHistory.RepairType.INTERNAL,
+                technician_name='Tech',
+                labor_cost=Decimal('100.00'),
+                parts_cost=Decimal('50.00'),
+                total_cost=Decimal('999.00'),  # Must be recalculated on save()
+                completion_date=datetime.date.today(),
+                verified_by=verifier,
+            )
+            rec.refresh_from_db()
+            self.assertEqual(rec.total_cost, Decimal('150.00'))
+
+        # Partial update_fields saving labor_cost keeps total_cost synchronized
+        first_rec = RepairHistory.objects.filter(ticket=ticket).first()
+        first_rec.labor_cost = Decimal('200.00')
+        first_rec.save(update_fields=['labor_cost'])
+        first_rec.refresh_from_db()
+        self.assertEqual(first_rec.total_cost, Decimal('250.00'))
+
+        # Negative labor_cost and parts_cost rejected by model clean() / save()
+        for bad_kwargs, expected_field in (
+            ({'labor_cost': Decimal('-1.00'), 'parts_cost': Decimal('10.00')}, 'labor_cost'),
+            ({'labor_cost': Decimal('10.00'), 'parts_cost': Decimal('-0.50')}, 'parts_cost'),
+        ):
+            bad_rec = RepairHistory(
+                ticket=ticket,
+                action_taken='Negative cost',
+                repair_type=RepairHistory.RepairType.INTERNAL,
+                technician_name='Tech',
+                completion_date=datetime.date.today(),
+                verified_by=self.incharge_a,
+                **bad_kwargs,
+            )
+            with self.assertRaises(ValidationError) as ctx:
+                bad_rec.clean()
+            self.assertIn(expected_field, ctx.exception.message_dict)
+            with self.assertRaises(ValidationError):
+                bad_rec.save()
+
+        # DB CheckConstraints reject negative labor_cost, parts_cost, total_cost, and mismatched sum
+        db_bad_cases = (
+            (Decimal('-1.00'), Decimal('0.00'), Decimal('-1.00')),
+            (Decimal('0.00'), Decimal('-1.00'), Decimal('-1.00')),
+            (Decimal('10.00'), Decimal('10.00'), Decimal('-5.00')),
+            (Decimal('10.00'), Decimal('15.00'), Decimal('99.00')),
+        )
+        for labor, parts, total in db_bad_cases:
+            raw_rec = RepairHistory(
+                ticket=ticket,
+                action_taken='DB constraint test',
+                repair_type=RepairHistory.RepairType.INTERNAL,
+                technician_name='Tech',
+                labor_cost=labor,
+                parts_cost=parts,
+                total_cost=total,
+                completion_date=datetime.date.today(),
+                verified_by=self.incharge_a,
+            )
+            with self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    RepairHistory.objects.bulk_create([raw_rec])
+
+        # Inactive LAB_INCHARGE / ADMIN and wrong-role verifiers rejected
+        inactive_incharge = User.objects.create_user(
+            username='rel_incharge_inactive',
+            email='rel_in_inact@college.edu',
+            university_id='STF-REL-INA',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            is_active=False,
+            must_change_password=False,
+        )
+        inactive_admin = User.objects.create_user(
+            username='rel_admin_inactive',
+            email='rel_ad_inact@college.edu',
+            university_id='ADM-REL-INA',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            is_active=False,
+            must_change_password=False,
+        )
+        for bad_verifier in (inactive_incharge, inactive_admin, self.student_one, self.faculty):
+            bad_rec = RepairHistory(
+                ticket=ticket,
+                action_taken='Invalid verifier',
+                repair_type=RepairHistory.RepairType.INTERNAL,
+                technician_name='Tech',
+                labor_cost=Decimal('50.00'),
+                parts_cost=Decimal('50.00'),
+                completion_date=datetime.date.today(),
+                verified_by=bad_verifier,
+            )
+            with self.assertRaises(ValidationError) as ctx:
+                bad_rec.clean()
+            self.assertIn('verified_by', ctx.exception.message_dict)
+            with self.assertRaises(ValidationError):
+                bad_rec.save()
+
+        # RepairHistoryAdmin exposes total_cost as read-only
+        self.client.force_login(self.admin)
+        add_get = self.client.get(reverse('admin:maintenance_repairhistory_add'))
+        self.assertEqual(add_get.status_code, 200)
+        self.assertNotContains(add_get, 'name="total_cost"')
+        change_get = self.client.get(reverse('admin:maintenance_repairhistory_change', args=[first_rec.pk]))
+        self.assertEqual(change_get.status_code, 200)
+        self.assertNotContains(change_get, 'name="total_cost"')
+
+    def test_stage_6b2a_ticket_number_collision_retry_and_unrelated_integrity_error(self):
+        original_save = MaintenanceTicket.save
+        audit_before = AuditLog.objects.count()
+
+        # Retry succeeds when attempt 1 collides on ticket_number and attempt 2 succeeds
+        calls = {'count': 0}
+
+        def collide_once(instance, *args, **kwargs):
+            calls['count'] += 1
+            if calls['count'] == 1:
+                raise IntegrityError(
+                    'duplicate key value violates unique constraint '
+                    '"maintenance_maintenanceticket_ticket_number_key"'
+                )
+            return original_save(instance, *args, **kwargs)
+
+        with patch.object(MaintenanceTicket, 'save', autospec=True, side_effect=collide_once):
+            ticket = create_maintenance_ticket(
+                actor=self.student_one,
+                laboratory=self.lab_a,
+                category=MaintenanceTicket.ProblemCategory.AC,
+                title='Retry Success',
+                description='Should succeed on second attempt.',
+            )
+        self.assertEqual(calls['count'], 2)
+        self.assertTrue(MaintenanceTicket.objects.filter(pk=ticket.pk).exists())
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+        # Retry stops after exactly 3 attempts on repeated ticket_number collisions
+        calls_three = {'count': 0}
+
+        def collide_always(instance, *args, **kwargs):
+            calls_three['count'] += 1
+            raise IntegrityError(
+                'duplicate key value violates unique constraint '
+                '"maintenance_maintenanceticket_ticket_number_key"'
+            )
+
+        with patch.object(MaintenanceTicket, 'save', autospec=True, side_effect=collide_always):
+            with self.assertRaises(ValidationError):
+                create_maintenance_ticket(
+                    actor=self.student_one,
+                    laboratory=self.lab_a,
+                    category=MaintenanceTicket.ProblemCategory.AC,
+                    title='Retry Exhausted',
+                    description='Should stop after 3 attempts.',
+                )
+        self.assertEqual(calls_three['count'], 3)
+        self.assertEqual(MaintenanceTicket.objects.count(), 1)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+        # Unrelated IntegrityError is NOT retried (stops after 1 attempt)
+        calls_other = {'count': 0}
+
+        def unrelated_error(instance, *args, **kwargs):
+            calls_other['count'] += 1
+            raise IntegrityError(
+                'new row for relation "maintenance_maintenanceticket" violates check constraint '
+                '"chk_mnt_lab_or_resource_req"'
+            )
+
+        with patch.object(MaintenanceTicket, 'save', autospec=True, side_effect=unrelated_error):
+            with self.assertRaises(ValidationError):
+                create_maintenance_ticket(
+                    actor=self.student_one,
+                    laboratory=self.lab_a,
+                    category=MaintenanceTicket.ProblemCategory.AC,
+                    title='Unrelated IntegrityError',
+                    description='Should not retry.',
+                )
+        self.assertEqual(calls_other['count'], 1)
+        self.assertEqual(MaintenanceTicket.objects.count(), 1)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+
+    def test_stage_6b2a_hardening_decimal_inline_and_pgcode_detection(self):
+        ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            title='Hardening Test Ticket',
+            description='Testing decimal hardening, inline readonly, and pgcode.',
+        )
+
+        # NaN, Infinity, -Infinity, non-numeric, and None rejected with ValidationError
+        invalid_values = (
+            Decimal('NaN'),
+            Decimal('Infinity'),
+            Decimal('-Infinity'),
+            'abc',
+            object(),
+            None,
+        )
+        for bad_val in invalid_values:
+            for field_name in ('labor_cost', 'parts_cost'):
+                kwargs = {'labor_cost': Decimal('10.00'), 'parts_cost': Decimal('10.00')}
+                kwargs[field_name] = bad_val
+                rec = RepairHistory(
+                    ticket=ticket,
+                    action_taken='Bad decimal',
+                    repair_type=RepairHistory.RepairType.INTERNAL,
+                    technician_name='Tech',
+                    completion_date=datetime.date.today(),
+                    verified_by=self.incharge_a,
+                    **kwargs,
+                )
+                with self.assertRaises(ValidationError, msg=f'{field_name}={bad_val!r}') as ctx:
+                    rec.clean()
+                self.assertIn(field_name, ctx.exception.message_dict)
+                with self.assertRaises(ValidationError, msg=f'{field_name}={bad_val!r}'):
+                    rec.save()
+
+        # Float input converts via str() without binary precision artifacts
+        float_rec = RepairHistory.objects.create(
+            ticket=ticket,
+            action_taken='Float precision check',
+            repair_type=RepairHistory.RepairType.INTERNAL,
+            technician_name='Tech',
+            labor_cost=100.1,
+            parts_cost=0.2,
+            completion_date=datetime.date.today(),
+            verified_by=self.incharge_a,
+        )
+        float_rec.refresh_from_db()
+        self.assertEqual(float_rec.labor_cost, Decimal('100.10'))
+        self.assertEqual(float_rec.parts_cost, Decimal('0.20'))
+        self.assertEqual(float_rec.total_cost, Decimal('100.30'))
+
+        # Partial update_fields on parts_cost keeps total_cost synchronized
+        float_rec.parts_cost = 19.9
+        float_rec.save(update_fields=['parts_cost'])
+        float_rec.refresh_from_db()
+        self.assertEqual(float_rec.parts_cost, Decimal('19.90'))
+        self.assertEqual(float_rec.total_cost, Decimal('120.00'))
+
+        # save(update_fields=['verified_by']) rejects inactive or wrong-role verifier
+        inactive_incharge = User.objects.create_user(
+            username='hard_incharge_ina',
+            email='hard_in_ina@college.edu',
+            university_id='STF-HRD-INA',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            is_active=False,
+            must_change_password=False,
+        )
+        for bad_verifier in (inactive_incharge, self.student_one, self.faculty):
+            float_rec.verified_by = bad_verifier
+            with self.assertRaises(ValidationError) as ctx:
+                float_rec.save(update_fields=['verified_by'])
+            self.assertIn('verified_by', ctx.exception.message_dict)
+            float_rec.refresh_from_db()
+            self.assertEqual(float_rec.verified_by_id, self.incharge_a.pk)
+
+        # RepairHistoryInline marks total_cost as read-only on MaintenanceTicket change page
+        inline = RepairHistoryInline(MaintenanceTicket, admin.site)
+        self.assertIn('total_cost', inline.readonly_fields)
+        self.client.force_login(self.admin)
+        change_resp = self.client.get(
+            reverse('admin:maintenance_maintenanceticket_change', args=[ticket.pk])
+        )
+        self.assertEqual(change_resp.status_code, 200)
+        self.assertNotContains(change_resp, 'name="repair_history-0-total_cost"')
+        self.assertNotContains(change_resp, 'name="repair_history-__prefix__-total_cost"')
+
+        # _is_ticket_number_collision() checks pgcode='23505' + constraint_name accurately
+        class _FakePGError(Exception):
+            def __init__(self, pgcode, constraint_name):
+                super().__init__('pg error')
+                self.pgcode = pgcode
+                self.diag = SimpleNamespace(constraint_name=constraint_name)
+
+        ticket_col_exc = IntegrityError('generic unique failure')
+        ticket_col_exc.__cause__ = _FakePGError(
+            '23505',
+            'maintenance_maintenanceticket_ticket_number_key',
+        )
+        self.assertTrue(_is_ticket_number_collision(ticket_col_exc))
+
+        other_col_exc = IntegrityError('generic unique failure')
+        other_col_exc.__cause__ = _FakePGError('23505', 'unique_other_constraint')
+        self.assertFalse(_is_ticket_number_collision(other_col_exc))

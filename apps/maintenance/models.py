@@ -1,3 +1,4 @@
+from decimal import Decimal, InvalidOperation
 import uuid
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -61,7 +62,7 @@ class MaintenanceTicket(models.Model):
     )
     resource = models.ForeignKey(
         'inventory.Resource',
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         null=True,
         blank=True,
         related_name='maintenance_tickets',
@@ -134,7 +135,10 @@ class MaintenanceTicket(models.Model):
         verbose_name = 'Maintenance Ticket'
         verbose_name_plural = 'Maintenance Tickets'
         constraints = [
-            models.UniqueConstraint(fields=['ticket_number'], name='unique_mnt_ticket_number'),
+            models.CheckConstraint(
+                condition=models.Q(laboratory__isnull=False) | models.Q(resource__isnull=False),
+                name='chk_mnt_lab_or_resource_req',
+            ),
         ]
         indexes = [
             models.Index(fields=['resource', 'status'], name='idx_mnt_resource_status'),
@@ -147,6 +151,10 @@ class MaintenanceTicket(models.Model):
 
     def clean(self):
         super().clean()
+        if not self.laboratory_id and not self.resource_id:
+            raise ValidationError({
+                'laboratory': 'Select either a laboratory or an affected equipment item.'
+            })
         if self.resource and self.laboratory and self.resource.laboratory_id != self.laboratory_id:
             raise ValidationError({
                 'resource': 'Selected equipment does not belong to the chosen laboratory.'
@@ -177,7 +185,7 @@ class RepairHistory(models.Model):
     )
     ticket = models.ForeignKey(
         MaintenanceTicket,
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         related_name='repair_history',
         verbose_name="Parent Maintenance Ticket"
     )
@@ -249,16 +257,78 @@ class RepairHistory(models.Model):
         ordering = ['-completion_date']
         verbose_name = 'Repair History Log'
         verbose_name_plural = 'Repair History Logs'
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(labor_cost__gte=0),
+                name='chk_repair_labor_cost_nonneg',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(parts_cost__gte=0),
+                name='chk_repair_parts_cost_nonneg',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_cost__gte=0),
+                name='chk_repair_total_cost_nonneg',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_cost=models.F('labor_cost') + models.F('parts_cost')),
+                name='chk_repair_total_matches_sum',
+            ),
+        ]
 
     def __str__(self):
         return f"Repair on {self.ticket.ticket_number} by {self.technician_name} ({self.completion_date})"
 
+    def _parse_nonneg_decimal(self, value, label: str, field_name: str, errors: dict):
+        if value is None:
+            errors[field_name] = f"{label} is required."
+            return None
+        try:
+            parsed = value if isinstance(value, Decimal) else Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            errors[field_name] = f"{label} must be a valid decimal number."
+            return None
+        if not parsed.is_finite():
+            errors[field_name] = f"{label} must be a finite decimal number."
+            return None
+        if parsed < 0:
+            errors[field_name] = f"{label} cannot be negative."
+            return None
+        return parsed
+
+    def _validate_and_compute(self):
+        errors = {}
+        labor = self._parse_nonneg_decimal(self.labor_cost, "Labor cost", 'labor_cost', errors)
+        parts = self._parse_nonneg_decimal(self.parts_cost, "Parts cost", 'parts_cost', errors)
+
+        if self.verified_by_id:
+            verifier = self.verified_by
+            is_allowed_role = (
+                getattr(verifier, 'is_superuser', False)
+                or getattr(verifier, 'role', None) in ('LAB_INCHARGE', 'ADMIN')
+            )
+            if not getattr(verifier, 'is_active', False) or not is_allowed_role:
+                errors['verified_by'] = (
+                    "Verifying user must be an active LAB_INCHARGE, ADMIN, or superuser."
+                )
+
+        if errors:
+            raise ValidationError(errors)
+
+        self.labor_cost = labor
+        self.parts_cost = parts
+        self.total_cost = labor + parts
+
     def clean(self):
         super().clean()
-        expected_total = (self.labor_cost or 0) + (self.parts_cost or 0)
-        if self.total_cost != expected_total:
-            self.total_cost = expected_total
-        if self.verified_by and self.verified_by.role not in ['LAB_INCHARGE', 'ADMIN']:
-            raise ValidationError({
-                'verified_by': "Verifying technician must hold the LAB_INCHARGE or ADMIN role."
-            })
+        self._validate_and_compute()
+
+    def save(self, *args, **kwargs):
+        self._validate_and_compute()
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None:
+            fields = set(update_fields)
+            if ('labor_cost' in fields or 'parts_cost' in fields) and 'total_cost' not in fields:
+                fields.add('total_cost')
+                kwargs['update_fields'] = list(fields)
+        super().save(*args, **kwargs)
