@@ -140,7 +140,7 @@ def create_lab_reservation(
 
     try:
         with transaction.atomic():
-            fresh_lab = Laboratory.objects.get(pk=laboratory.pk)
+            fresh_lab = Laboratory.objects.select_for_update(of=('self',)).get(pk=laboratory.pk)
             if not fresh_lab.is_active:
                 raise ValidationError({
                     'laboratory': "Cannot create a reservation for an inactive laboratory."

@@ -677,7 +677,11 @@ class LabReservationConcurrencyTests(TransactionTestCase):
             ).count(),
             1,
         )
-        self.assertEqual(sorted(item[0] for item in outcomes), ['ok', 'validation_error'])
+        self.assertEqual(
+            sorted(item[0] for item in outcomes),
+            ['ok', 'validation_error'],
+            msg=f'outcomes={outcomes!r}',
+        )
         self.assertEqual(
             AuditLog.objects.filter(
                 target_model='LabReservation',
