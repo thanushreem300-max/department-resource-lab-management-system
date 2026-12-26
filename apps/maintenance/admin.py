@@ -1,13 +1,20 @@
 from django import forms
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
+from django.shortcuts import redirect
+from django.urls import reverse
 from django.utils import timezone
 
 from apps.core.audit import log_audit_event
 from apps.core.models import AuditLog
 from apps.maintenance.models import MaintenanceTicket, RepairHistory
-from apps.maintenance.services import ALLOWED_TICKET_TRANSITIONS, is_terminal_ticket_status
+from apps.maintenance.services import (
+    ALLOWED_TICKET_TRANSITIONS,
+    get_ticket_laboratory,
+    is_terminal_ticket_status,
+)
 from apps.users.models import User
 
 
@@ -32,8 +39,18 @@ def _is_authorized_admin(user) -> bool:
     )
 
 
-def _get_ticket_laboratory(ticket: MaintenanceTicket):
-    return ticket.laboratory or (ticket.resource.laboratory if ticket.resource else None)
+def _repair_history_audit_changes(repair: RepairHistory, *, event: str, **extra) -> dict:
+    """Build a safe AuditLog payload for RepairHistory events without personal identifiers."""
+    payload = {
+        'event': event,
+        'source': 'django_admin',
+        'ticket_number': repair.ticket.ticket_number,
+        'repair_type': repair.repair_type,
+        'total_cost': str(repair.total_cost),
+        'completion_date': repair.completion_date.isoformat() if repair.completion_date else None,
+    }
+    payload.update(extra)
+    return payload
 
 
 class _AdminOnlyMaintenanceMixin:
@@ -201,7 +218,7 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
                     obj.resolved_at = now
             with transaction.atomic():
                 super().save_model(request, obj, form, change)
-                lab = _get_ticket_laboratory(obj)
+                lab = get_ticket_laboratory(obj)
                 log_audit_event(
                     actor=request.user,
                     action=AuditLog.AuditAction.DEFECT_LOGGED,
@@ -256,8 +273,67 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
                 },
             )
 
+    def save_formset(self, request, form, formset, change):
+        if formset.model is not RepairHistory:
+            super().save_formset(request, form, formset, change)
+            return
+
+        with transaction.atomic():
+            deleted_targets = [
+                f.instance
+                for f in formset.forms
+                if (
+                    formset.can_delete
+                    and formset._should_delete_form(f)
+                    and f.instance.pk is not None
+                )
+            ]
+            deleted_pks = {obj.pk for obj in deleted_targets}
+            for obj in deleted_targets:
+                log_audit_event(
+                    actor=request.user,
+                    action=AuditLog.AuditAction.DELETE,
+                    target=obj,
+                    request=request,
+                    changes=_repair_history_audit_changes(
+                        obj,
+                        event='repair_history_admin_deleted',
+                        inline=True,
+                    ),
+                )
+
+            super().save_formset(request, form, formset, change)
+
+            for obj in formset.new_objects:
+                log_audit_event(
+                    actor=request.user,
+                    action=AuditLog.AuditAction.CREATE,
+                    target=obj,
+                    request=request,
+                    changes=_repair_history_audit_changes(
+                        obj,
+                        event='repair_history_admin_created',
+                        inline=True,
+                    ),
+                )
+            for obj, changed_fields in formset.changed_objects:
+                if obj.pk in deleted_pks:
+                    continue
+                log_audit_event(
+                    actor=request.user,
+                    action=AuditLog.AuditAction.UPDATE,
+                    target=obj,
+                    request=request,
+                    changes=_repair_history_audit_changes(
+                        obj,
+                        event='repair_history_admin_updated',
+                        inline=True,
+                        changed_fields=sorted(changed_fields),
+                    ),
+                )
+
     def delete_model(self, request, obj):
-        lab = _get_ticket_laboratory(obj)
+        lab = get_ticket_laboratory(obj)
         with transaction.atomic():
             log_audit_event(
                 actor=request.user,
@@ -274,13 +350,24 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
             )
             super().delete_model(request, obj)
 
+    def delete_view(self, request, object_id, extra_context=None):
+        try:
+            return super().delete_view(request, object_id, extra_context=extra_context)
+        except ProtectedError:
+            self.message_user(
+                request,
+                "Cannot delete this maintenance ticket because protected repair history records exist.",
+                level=messages.ERROR,
+            )
+            return redirect(reverse('admin:maintenance_maintenanceticket_change', args=[object_id]))
+
     def delete_queryset(self, request, queryset):
         with transaction.atomic():
             tickets = list(queryset.select_related('laboratory', 'resource__laboratory'))
             if not tickets:
                 return
             for ticket in tickets:
-                lab = _get_ticket_laboratory(ticket)
+                lab = get_ticket_laboratory(ticket)
                 log_audit_event(
                     actor=request.user,
                     action=AuditLog.AuditAction.DELETE,
@@ -297,9 +384,83 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
                 )
             MaintenanceTicket.objects.filter(pk__in=[ticket.pk for ticket in tickets]).delete()
 
+    def response_action(self, request, queryset):
+        try:
+            return super().response_action(request, queryset)
+        except ProtectedError:
+            self.message_user(
+                request,
+                "No maintenance tickets were deleted because one or more selected tickets have "
+                "protected repair history records.",
+                level=messages.ERROR,
+            )
+            return redirect(reverse('admin:maintenance_maintenanceticket_changelist'))
+
 
 @admin.register(RepairHistory)
 class RepairHistoryAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
     list_display = ('ticket', 'repair_type', 'technician_name', 'total_cost', 'completion_date', 'verified_by')
     list_filter = ('repair_type', 'completion_date')
     readonly_fields = ('total_cost',)
+
+    def save_model(self, request, obj, form, change):
+        if change and not form.changed_data:
+            return
+        with transaction.atomic():
+            super().save_model(request, obj, form, change)
+            if not change:
+                log_audit_event(
+                    actor=request.user,
+                    action=AuditLog.AuditAction.CREATE,
+                    target=obj,
+                    request=request,
+                    changes=_repair_history_audit_changes(
+                        obj,
+                        event='repair_history_admin_created',
+                    ),
+                )
+            else:
+                log_audit_event(
+                    actor=request.user,
+                    action=AuditLog.AuditAction.UPDATE,
+                    target=obj,
+                    request=request,
+                    changes=_repair_history_audit_changes(
+                        obj,
+                        event='repair_history_admin_updated',
+                        changed_fields=sorted(form.changed_data),
+                    ),
+                )
+
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            log_audit_event(
+                actor=request.user,
+                action=AuditLog.AuditAction.DELETE,
+                target=obj,
+                request=request,
+                changes=_repair_history_audit_changes(
+                    obj,
+                    event='repair_history_admin_deleted',
+                ),
+            )
+            super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic():
+            repairs = list(queryset.select_related('ticket'))
+            if not repairs:
+                return
+            for repair in repairs:
+                log_audit_event(
+                    actor=request.user,
+                    action=AuditLog.AuditAction.DELETE,
+                    target=repair,
+                    request=request,
+                    changes=_repair_history_audit_changes(
+                        repair,
+                        event='repair_history_admin_deleted',
+                        bulk=True,
+                    ),
+                )
+            RepairHistory.objects.filter(pk__in=[repair.pk for repair in repairs]).delete()

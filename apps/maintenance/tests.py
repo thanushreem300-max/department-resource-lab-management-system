@@ -28,6 +28,7 @@ from apps.maintenance.services import (
     _is_ticket_number_collision,
     create_maintenance_ticket,
     get_allowed_next_statuses,
+    get_ticket_laboratory,
     update_maintenance_ticket_status,
 )
 from apps.users.models import User
@@ -2146,3 +2147,433 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         other_col_exc = IntegrityError('generic unique failure')
         other_col_exc.__cause__ = _FakePGError('23505', 'unique_other_constraint')
         self.assertFalse(_is_ticket_number_collision(other_col_exc))
+
+    def test_stage_6b2b1_shared_helper_and_mismatched_query_isolation(self):
+        # Direct laboratory
+        direct = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            title='Direct Lab Ticket',
+            description='Assigned to lab_a.',
+        )
+        self.assertEqual(get_ticket_laboratory(direct), self.lab_a)
+
+        # Resource-derived laboratory (laboratory=None, resource=res_a)
+        res_derived = MaintenanceTicket(
+            ticket_number='MNT-6B2B1-RES',
+            laboratory=None,
+            resource=self.res_a,
+            category=MaintenanceTicket.ProblemCategory.PROJECTOR,
+            reported_by=self.student_one,
+            title='Resource-Derived Ticket',
+            description='Lab derived from resource.',
+            status=MaintenanceTicket.MaintenanceStatus.OPEN,
+        )
+        MaintenanceTicket.objects.bulk_create([res_derived])
+        res_derived = MaintenanceTicket.objects.get(ticket_number='MNT-6B2B1-RES')
+        self.assertEqual(get_ticket_laboratory(res_derived), self.lab_a)
+
+        # Neither laboratory nor resource (in-memory check) and None
+        neither = MaintenanceTicket(laboratory=None, resource=None)
+        self.assertIsNone(get_ticket_laboratory(neither))
+        self.assertIsNone(get_ticket_laboratory(None))
+
+        # Corrupt mismatched row: laboratory=lab_a, resource=res_b (in lab_b in a separate dept)
+        other_dept = Department.objects.create(name='Other Dept', code='OTHR')
+        other_lab = Laboratory.objects.create(
+            department=other_dept,
+            name='Other Dept Lab',
+            code='OTHR-LAB-101',
+            building='Block D',
+            room_number='101',
+            seating_capacity=20,
+            total_workstations=10,
+            is_active=True,
+        )
+        other_incharge = User.objects.create_user(
+            username='b2b1_other_ic',
+            email='b2b1_other_ic@college.edu',
+            university_id='STF-B2B1-O',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=other_dept,
+            must_change_password=False,
+        )
+        other_lab.in_charge = other_incharge
+        other_lab.save(update_fields=['in_charge'])
+        other_faculty = User.objects.create_user(
+            username='b2b1_other_fac',
+            email='b2b1_other_fac@college.edu',
+            university_id='FAC-B2B1-O',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=other_dept,
+            must_change_password=False,
+        )
+        other_res = Resource.objects.create(
+            name='Other Dept PC',
+            asset_tag='BIT-OTHR-101-01',
+            category=ResourceCategory.objects.get(slug='computer-equipment'),
+            laboratory=other_lab,
+            quantity=2,
+            available_quantity=2,
+            status=Resource.ResourceStatus.AVAILABLE,
+            condition=Resource.Condition.GOOD,
+            storage_location='Room 101',
+        )
+        mismatched = MaintenanceTicket(
+            ticket_number='MNT-6B2B1-MIS',
+            laboratory=self.lab_a,
+            resource=other_res,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            reported_by=self.student_one,
+            title='Mismatched Lab/Resource Ticket',
+            description='Direct lab is lab_a; resource is in other_lab.',
+            status=MaintenanceTicket.MaintenanceStatus.OPEN,
+        )
+        MaintenanceTicket.objects.bulk_create([mismatched])
+        mismatched = MaintenanceTicket.objects.get(ticket_number='MNT-6B2B1-MIS')
+        self.assertEqual(get_ticket_laboratory(mismatched), self.lab_a)
+
+        # In-Charge of lab_a sees all 3 (effective lab is lab_a)
+        self.client.force_login(self.incharge_a)
+        ic_a_resp = self.client.get(reverse('maintenance:ticket_list'))
+        self.assertEqual(
+            {t.pk for t in ic_a_resp.context['tickets']},
+            {direct.pk, res_derived.pk, mismatched.pk},
+        )
+
+        # In-Charge of other_lab must NOT see mismatched row
+        self.client.force_login(other_incharge)
+        ic_o_resp = self.client.get(reverse('maintenance:ticket_list'))
+        self.assertEqual(list(ic_o_resp.context['tickets']), [])
+
+        # Admin filter ?laboratory=other_lab must NOT return mismatched row
+        self.client.force_login(self.admin)
+        admin_filtered = self.client.get(
+            reverse('maintenance:ticket_list'),
+            {'laboratory': str(other_lab.pk)},
+        )
+        self.assertEqual(list(admin_filtered.context['tickets']), [])
+
+        # Faculty in other_dept must NOT see mismatched row or count it in open_tickets_count
+        self.client.force_login(other_faculty)
+        fac_resp = self.client.get(reverse('maintenance:faculty_reports'))
+        self.assertEqual(list(fac_resp.context['complaints']), [])
+        self.assertEqual(fac_resp.context['department_labs'][0].open_tickets_count, 0)
+        self.assertContains(fac_resp, '>Active<')
+
+    def test_stage_6b2b1_repair_history_admin_and_inline_audits_and_rollback(self):
+        ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            title='Repair Audit Ticket',
+            description='Testing RepairHistoryAdmin and inline audits.',
+        )
+        self.client.force_login(self.admin)
+        add_url = reverse('admin:maintenance_repairhistory_add')
+        changelist_url = reverse('admin:maintenance_repairhistory_changelist')
+
+        def _assert_safe_payload(audit):
+            for key in ('ticket_number', 'repair_type', 'total_cost', 'completion_date'):
+                self.assertIn(key, audit.changes)
+            serialized = str(audit.changes)
+            self.assertNotIn(self.student_one.university_id, serialized)
+            self.assertNotIn(self.student_one.email, serialized)
+
+        # RepairHistoryAdmin CREATE
+        create_resp = self.client.post(
+            add_url,
+            {
+                'ticket': str(ticket.pk),
+                'action_taken': 'Replaced fuse',
+                'parts_replaced': 'Fuse 5A',
+                'repair_type': RepairHistory.RepairType.INTERNAL,
+                'technician_name': 'Tech A',
+                'labor_cost': '100.00',
+                'parts_cost': '50.00',
+                'invoice_number': 'INV-1',
+                'completion_date': datetime.date.today().isoformat(),
+                'post_repair_condition': 'GOOD',
+                'verified_by': str(self.incharge_a.pk),
+            },
+        )
+        self.assertEqual(create_resp.status_code, 302)
+        repair = RepairHistory.objects.get(ticket=ticket, action_taken='Replaced fuse')
+        create_audit = AuditLog.objects.get(
+            target_model='RepairHistory',
+            target_object_id=str(repair.pk),
+            action=AuditLog.AuditAction.CREATE,
+        )
+        self.assertEqual(create_audit.changes['event'], 'repair_history_admin_created')
+        self.assertEqual(create_audit.changes['total_cost'], '150.00')
+        _assert_safe_payload(create_audit)
+
+        # RepairHistoryAdmin UPDATE (and no-op suppression)
+        change_url = reverse('admin:maintenance_repairhistory_change', args=[repair.pk])
+        base_data = {
+            'ticket': str(ticket.pk),
+            'action_taken': 'Replaced fuse',
+            'parts_replaced': 'Fuse 5A',
+            'repair_type': RepairHistory.RepairType.INTERNAL,
+            'technician_name': 'Tech A',
+            'labor_cost': '100.00',
+            'parts_cost': '50.00',
+            'invoice_number': 'INV-1',
+            'completion_date': datetime.date.today().isoformat(),
+            'post_repair_condition': 'GOOD',
+            'verified_by': str(self.incharge_a.pk),
+        }
+        audit_before_noop = AuditLog.objects.count()
+        self.assertEqual(self.client.post(change_url, base_data).status_code, 302)
+        self.assertEqual(AuditLog.objects.count(), audit_before_noop)
+
+        upd_data = {**base_data, 'technician_name': 'Tech B', 'labor_cost': '200.00'}
+        self.assertEqual(self.client.post(change_url, upd_data).status_code, 302)
+        upd_audit = AuditLog.objects.get(
+            target_model='RepairHistory',
+            target_object_id=str(repair.pk),
+            action=AuditLog.AuditAction.UPDATE,
+        )
+        self.assertEqual(upd_audit.changes['total_cost'], '250.00')
+        self.assertIn('technician_name', upd_audit.changes['changed_fields'])
+        _assert_safe_payload(upd_audit)
+
+        # RepairHistoryAdmin single DELETE (exactly 1 audit entry)
+        del_url = reverse('admin:maintenance_repairhistory_delete', args=[repair.pk])
+        self.assertEqual(self.client.post(del_url, {'post': 'yes'}).status_code, 302)
+        self.assertFalse(RepairHistory.objects.filter(pk=repair.pk).exists())
+        del_audits = AuditLog.objects.filter(
+            target_model='RepairHistory',
+            target_object_id=str(repair.pk),
+            action=AuditLog.AuditAction.DELETE,
+        )
+        self.assertEqual(del_audits.count(), 1)
+        _assert_safe_payload(del_audits.first())
+
+        # RepairHistoryAdmin bulk DELETE (1 audit entry per row, bulk=True)
+        r1 = RepairHistory.objects.create(
+            ticket=ticket, action_taken='Bulk 1', repair_type=RepairHistory.RepairType.INTERNAL,
+            technician_name='T1', labor_cost=Decimal('10.00'), parts_cost=Decimal('5.00'),
+            completion_date=datetime.date.today(), verified_by=self.incharge_a,
+        )
+        r2 = RepairHistory.objects.create(
+            ticket=ticket, action_taken='Bulk 2', repair_type=RepairHistory.RepairType.VENDOR,
+            technician_name='T2', labor_cost=Decimal('20.00'), parts_cost=Decimal('10.00'),
+            completion_date=datetime.date.today(), verified_by=self.admin,
+        )
+        bulk_resp = self.client.post(
+            changelist_url,
+            {'action': 'delete_selected', '_selected_action': [str(r1.pk), str(r2.pk)], 'post': 'yes'},
+        )
+        self.assertEqual(bulk_resp.status_code, 302)
+        self.assertEqual(RepairHistory.objects.filter(ticket=ticket).count(), 0)
+        bulk_audits = AuditLog.objects.filter(
+            target_model='RepairHistory',
+            target_object_id__in=[str(r1.pk), str(r2.pk)],
+            action=AuditLog.AuditAction.DELETE,
+        )
+        self.assertEqual(bulk_audits.count(), 2)
+        self.assertTrue(all(a.changes.get('bulk') is True for a in bulk_audits))
+
+        # RepairHistoryInline CREATE, UPDATE, DELETE via MaintenanceTicket change view
+        ticket_change_url = reverse('admin:maintenance_maintenanceticket_change', args=[ticket.pk])
+        ticket_fields = {
+            'ticket_number': ticket.ticket_number,
+            'laboratory': str(self.lab_a.pk),
+            'category': ticket.category,
+            'title': ticket.title,
+            'description': ticket.description,
+            'severity': ticket.severity,
+            'status': ticket.status,
+            'resolution_remarks': '',
+        }
+        inline_create_data = {
+            **ticket_fields,
+            'repair_history-TOTAL_FORMS': '1',
+            'repair_history-INITIAL_FORMS': '0',
+            'repair_history-MIN_NUM_FORMS': '0',
+            'repair_history-MAX_NUM_FORMS': '1000',
+            'repair_history-0-action_taken': 'Inline Create',
+            'repair_history-0-parts_replaced': '',
+            'repair_history-0-repair_type': RepairHistory.RepairType.INTERNAL,
+            'repair_history-0-technician_name': 'Inline Tech',
+            'repair_history-0-labor_cost': '75.00',
+            'repair_history-0-parts_cost': '25.00',
+            'repair_history-0-invoice_number': '',
+            'repair_history-0-completion_date': datetime.date.today().isoformat(),
+            'repair_history-0-post_repair_condition': 'GOOD',
+            'repair_history-0-verified_by': str(self.incharge_a.pk),
+        }
+        self.assertEqual(self.client.post(ticket_change_url, inline_create_data).status_code, 302)
+        in_rec = RepairHistory.objects.get(ticket=ticket, action_taken='Inline Create')
+        in_create_audit = AuditLog.objects.get(
+            target_model='RepairHistory',
+            target_object_id=str(in_rec.pk),
+            action=AuditLog.AuditAction.CREATE,
+        )
+        self.assertTrue(in_create_audit.changes.get('inline'))
+        _assert_safe_payload(in_create_audit)
+
+        inline_update_data = {
+            **ticket_fields,
+            'repair_history-TOTAL_FORMS': '1',
+            'repair_history-INITIAL_FORMS': '1',
+            'repair_history-MIN_NUM_FORMS': '0',
+            'repair_history-MAX_NUM_FORMS': '1000',
+            'repair_history-0-id': str(in_rec.pk),
+            'repair_history-0-ticket': str(ticket.pk),
+            'repair_history-0-action_taken': 'Inline Updated',
+            'repair_history-0-parts_replaced': '',
+            'repair_history-0-repair_type': RepairHistory.RepairType.INTERNAL,
+            'repair_history-0-technician_name': 'Inline Tech',
+            'repair_history-0-labor_cost': '75.00',
+            'repair_history-0-parts_cost': '25.00',
+            'repair_history-0-invoice_number': '',
+            'repair_history-0-completion_date': datetime.date.today().isoformat(),
+            'repair_history-0-post_repair_condition': 'GOOD',
+            'repair_history-0-verified_by': str(self.incharge_a.pk),
+        }
+        self.assertEqual(self.client.post(ticket_change_url, inline_update_data).status_code, 302)
+        in_upd_audit = AuditLog.objects.get(
+            target_model='RepairHistory',
+            target_object_id=str(in_rec.pk),
+            action=AuditLog.AuditAction.UPDATE,
+        )
+        self.assertTrue(in_upd_audit.changes.get('inline'))
+        _assert_safe_payload(in_upd_audit)
+
+        inline_del_data = {
+            **inline_update_data,
+            'repair_history-0-DELETE': 'on',
+        }
+        self.assertEqual(self.client.post(ticket_change_url, inline_del_data).status_code, 302)
+        self.assertFalse(RepairHistory.objects.filter(pk=in_rec.pk).exists())
+        in_del_audit = AuditLog.objects.get(
+            target_model='RepairHistory',
+            target_object_id=str(in_rec.pk),
+            action=AuditLog.AuditAction.DELETE,
+        )
+        self.assertTrue(in_del_audit.changes.get('inline'))
+        _assert_safe_payload(in_del_audit)
+
+        # AuditLog failure rolls back RepairHistoryAdmin and RepairHistoryInline mutations
+        with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
+            with self.assertRaises(RuntimeError):
+                self.client.post(add_url, {**base_data, 'action_taken': 'Rollback Add'})
+        self.assertFalse(RepairHistory.objects.filter(action_taken='Rollback Add').exists())
+
+        rb_rec = RepairHistory.objects.create(
+            ticket=ticket, action_taken='Original RB', repair_type=RepairHistory.RepairType.INTERNAL,
+            technician_name='Tech', labor_cost=Decimal('10.00'), parts_cost=Decimal('10.00'),
+            completion_date=datetime.date.today(), verified_by=self.incharge_a,
+        )
+        with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    reverse('admin:maintenance_repairhistory_change', args=[rb_rec.pk]),
+                    {**base_data, 'action_taken': 'Mutated RB'},
+                )
+        rb_rec.refresh_from_db()
+        self.assertEqual(rb_rec.action_taken, 'Original RB')
+
+        with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
+            with self.assertRaises(RuntimeError):
+                self.client.post(reverse('admin:maintenance_repairhistory_delete', args=[rb_rec.pk]), {'post': 'yes'})
+        self.assertTrue(RepairHistory.objects.filter(pk=rb_rec.pk).exists())
+
+        with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    changelist_url,
+                    {'action': 'delete_selected', '_selected_action': [str(rb_rec.pk)], 'post': 'yes'},
+                )
+        self.assertTrue(RepairHistory.objects.filter(pk=rb_rec.pk).exists())
+
+        with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
+            with self.assertRaises(RuntimeError):
+                self.client.post(ticket_change_url, {**inline_create_data, 'repair_history-0-action_taken': 'Inline RB'})
+        self.assertFalse(RepairHistory.objects.filter(action_taken='Inline RB').exists())
+
+    def test_stage_6b2b1_admin_protected_ticket_delete_ux_and_atomicity(self):
+        protected_ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.PROJECTOR,
+            title='Protected Ticket',
+            description='Has repair history.',
+        )
+        unprotected_ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            title='Unprotected Ticket',
+            description='No repair history.',
+        )
+        repair = RepairHistory.objects.create(
+            ticket=protected_ticket,
+            action_taken='Replaced bulb',
+            repair_type=RepairHistory.RepairType.VENDOR,
+            technician_name='Vendor Tech',
+            labor_cost=Decimal('200.00'),
+            parts_cost=Decimal('800.00'),
+            completion_date=datetime.date.today(),
+            verified_by=self.incharge_a,
+        )
+
+        self.client.force_login(self.admin)
+        del_url = reverse('admin:maintenance_maintenanceticket_delete', args=[protected_ticket.pk])
+        change_url = reverse('admin:maintenance_maintenanceticket_change', args=[protected_ticket.pk])
+        changelist_url = reverse('admin:maintenance_maintenanceticket_changelist')
+
+        # 1. GET delete confirmation displays Django's protected-object warning
+        get_resp = self.client.get(del_url)
+        self.assertEqual(get_resp.status_code, 200)
+        self.assertIn('protected', get_resp.content.decode().lower())
+
+        # 2. Direct/forged POST deletion is blocked cleanly by Django Admin (HTTP 200 warning), no DELETE audit
+        audit_before = AuditLog.objects.filter(action=AuditLog.AuditAction.DELETE).count()
+        post_resp = self.client.post(del_url, {'post': 'yes'}, follow=True)
+        self.assertEqual(post_resp.status_code, 200)
+        self.assertIn('protected', post_resp.content.decode().lower())
+        self.assertTrue(MaintenanceTicket.objects.filter(pk=protected_ticket.pk).exists())
+        self.assertTrue(RepairHistory.objects.filter(pk=repair.pk).exists())
+        self.assertEqual(AuditLog.objects.filter(action=AuditLog.AuditAction.DELETE).count(), audit_before)
+
+        # 2b. Raced POST (RepairHistory inserted after get_deleted_objects) redirects safely with error message
+        ticket_admin = admin.site._registry[MaintenanceTicket]
+        with patch.object(
+            ticket_admin,
+            'get_deleted_objects',
+            return_value=([str(protected_ticket)], {}, set(), []),
+        ):
+            raced_resp = self.client.post(del_url, {'post': 'yes'}, follow=True)
+        self.assertRedirects(raced_resp, change_url)
+        self.assertContains(raced_resp, 'protected repair history records exist')
+        self.assertTrue(MaintenanceTicket.objects.filter(pk=protected_ticket.pk).exists())
+        self.assertTrue(RepairHistory.objects.filter(pk=repair.pk).exists())
+        self.assertEqual(AuditLog.objects.filter(action=AuditLog.AuditAction.DELETE).count(), audit_before)
+
+        # 3. Bulk delete containing protected + unprotected ticket rolls back completely (raced POST)
+        with patch.object(
+            ticket_admin,
+            'get_deleted_objects',
+            return_value=([str(protected_ticket), str(unprotected_ticket)], {}, set(), []),
+        ):
+            bulk_resp = self.client.post(
+                changelist_url,
+                {
+                    'action': 'delete_selected',
+                    '_selected_action': [str(protected_ticket.pk), str(unprotected_ticket.pk)],
+                    'post': 'yes',
+                },
+                follow=True,
+            )
+        self.assertRedirects(bulk_resp, changelist_url)
+        self.assertContains(bulk_resp, 'No maintenance tickets were deleted')
+        self.assertTrue(MaintenanceTicket.objects.filter(pk=protected_ticket.pk).exists())
+        self.assertTrue(MaintenanceTicket.objects.filter(pk=unprotected_ticket.pk).exists())
+        self.assertTrue(RepairHistory.objects.filter(pk=repair.pk).exists())
+        self.assertEqual(AuditLog.objects.filter(action=AuditLog.AuditAction.DELETE).count(), audit_before)

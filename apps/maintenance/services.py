@@ -89,12 +89,23 @@ def _authorize_student_reporter(actor):
     return actor
 
 
+def get_ticket_laboratory(ticket: MaintenanceTicket) -> Laboratory | None:
+    """Return the effective laboratory for a ticket (direct lab, or resource's lab fallback)."""
+    if ticket is None:
+        return None
+    if ticket.laboratory_id is not None:
+        return ticket.laboratory
+    if ticket.resource_id is not None:
+        return ticket.resource.laboratory
+    return None
+
+
 def _authorize_ticket_manager(actor, ticket: MaintenanceTicket):
     """Ensure actor is an active ADMIN/superuser or assigned LAB_INCHARGE for the ticket's lab."""
     if not _is_active_authenticated_user(actor):
         raise PermissionDenied("Authentication is required to manage maintenance tickets.")
 
-    lab = ticket.laboratory or (ticket.resource.laboratory if ticket.resource else None)
+    lab = get_ticket_laboratory(ticket)
     if lab is None:
         if not (getattr(actor, 'is_superuser', False) or getattr(actor, 'role', None) == User.Role.ADMIN):
             raise PermissionDenied("You do not have permission to manage this complaint.")

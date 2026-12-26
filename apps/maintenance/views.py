@@ -14,6 +14,7 @@ from apps.maintenance.models import MaintenanceTicket
 from apps.maintenance.services import (
     TERMINAL_TICKET_STATUSES,
     create_maintenance_ticket,
+    get_ticket_laboratory,
     is_terminal_ticket_status,
     update_maintenance_ticket_status,
 )
@@ -148,7 +149,8 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
         user = self.request.user
         if not (user.is_superuser or user.role == User.Role.ADMIN):
             queryset = queryset.filter(
-                Q(laboratory__in_charge=user) | Q(resource__laboratory__in_charge=user)
+                Q(laboratory__in_charge=user)
+                | Q(laboratory__isnull=True, resource__laboratory__in_charge=user)
             )
 
         raw_lab = (self.request.GET.get('laboratory') or '').strip()
@@ -161,7 +163,10 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
             if lab_uuid is None:
                 self._invalid_lab_filter = True
                 return queryset.none()
-            queryset = queryset.filter(Q(laboratory_id=lab_uuid) | Q(resource__laboratory_id=lab_uuid))
+            queryset = queryset.filter(
+                Q(laboratory_id=lab_uuid)
+                | Q(laboratory__isnull=True, resource__laboratory_id=lab_uuid)
+            )
         if status_filter in MaintenanceTicket.MaintenanceStatus.values:
             queryset = queryset.filter(status=status_filter)
         if category_filter in MaintenanceTicket.ProblemCategory.values:
@@ -202,7 +207,7 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
         ).prefetch_related('repair_history')
 
     def _check_lab_permission(self, ticket):
-        lab = ticket.laboratory or (ticket.resource.laboratory if ticket.resource else None)
+        lab = get_ticket_laboratory(ticket)
         if lab is None:
             if not (self.request.user.is_superuser or self.request.user.role == User.Role.ADMIN):
                 raise PermissionDenied('You do not have permission to manage this complaint.')
@@ -286,7 +291,8 @@ class FacultyComplaintListView(RoleRequiredMixin, ListView):
         labs = self._get_department_labs()
         return (
             MaintenanceTicket.objects.filter(
-                Q(laboratory__in=labs) | Q(resource__laboratory__in=labs)
+                Q(laboratory__in=labs)
+                | Q(laboratory__isnull=True, resource__laboratory__in=labs)
             )
             .select_related('laboratory', 'resource', 'reported_by', 'updated_by')
             .order_by('-created_at')
@@ -301,7 +307,8 @@ class FacultyComplaintListView(RoleRequiredMixin, ListView):
             lab_id_set = set(lab_ids)
             open_ticket_labs = (
                 MaintenanceTicket.objects.filter(
-                    Q(laboratory_id__in=lab_ids) | Q(resource__laboratory_id__in=lab_ids)
+                    Q(laboratory_id__in=lab_ids)
+                    | Q(laboratory__isnull=True, resource__laboratory_id__in=lab_ids)
                 )
                 .exclude(status__in=TERMINAL_TICKET_STATUSES)
                 .values_list('id', 'laboratory_id', 'resource__laboratory_id')
