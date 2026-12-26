@@ -43,7 +43,7 @@ class StudentDashboardView(RoleRequiredMixin, TemplateView):
         user = self.request.user
         my_complaints = (
             MaintenanceTicket.objects.filter(reported_by=user)
-            .select_related('laboratory', 'resource', 'updated_by')
+            .select_related('laboratory', 'resource', 'resource__laboratory', 'updated_by')
             .order_by('-created_at')
         )
         my_reservations = LabReservation.objects.filter(requested_by=user).select_related('laboratory')
@@ -88,9 +88,10 @@ class FacultyDashboardView(RoleRequiredMixin, TemplateView):
         )
         relevant_complaints = (
             MaintenanceTicket.objects.filter(
-                Q(laboratory__in=department_labs) | Q(resource__laboratory__in=department_labs)
+                Q(laboratory__in=department_labs)
+                | Q(laboratory__isnull=True, resource__laboratory__in=department_labs)
             )
-            .select_related('laboratory', 'resource', 'reported_by')
+            .select_related('laboratory', 'resource', 'resource__laboratory', 'reported_by')
             .order_by('-created_at')
         )
 
@@ -128,10 +129,11 @@ class LabInChargeDashboardView(RoleRequiredMixin, TemplateView):
         ).select_related('laboratory', 'requested_by')
         open_tickets = (
             MaintenanceTicket.objects.filter(
-                Q(laboratory__in=managed_labs) | Q(resource__laboratory__in=managed_labs)
+                Q(laboratory__in=managed_labs)
+                | Q(laboratory__isnull=True, resource__laboratory__in=managed_labs)
             )
             .exclude(status__in=TERMINAL_TICKET_STATUSES)
-            .select_related('laboratory', 'resource', 'reported_by')
+            .select_related('laboratory', 'resource', 'resource__laboratory', 'reported_by')
             .order_by('-created_at')
         )
 

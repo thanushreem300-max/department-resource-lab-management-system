@@ -109,7 +109,7 @@ class StudentComplaintListView(RoleRequiredMixin, ListView):
     def get_queryset(self):
         return (
             MaintenanceTicket.objects.filter(reported_by=self.request.user)
-            .select_related('laboratory', 'resource', 'updated_by')
+            .select_related('laboratory', 'resource', 'resource__laboratory', 'updated_by')
             .order_by('-created_at')
         )
 
@@ -124,7 +124,7 @@ class StudentComplaintDetailView(RoleRequiredMixin, DetailView):
 
     def get_queryset(self):
         return MaintenanceTicket.objects.select_related(
-            'laboratory', 'resource', 'reported_by', 'updated_by'
+            'laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by'
         )
 
     def get_object(self, queryset=None):
@@ -317,7 +317,7 @@ class FacultyComplaintListView(RoleRequiredMixin, ListView):
                 Q(laboratory__in=labs)
                 | Q(laboratory__isnull=True, resource__laboratory__in=labs)
             )
-            .select_related('laboratory', 'resource', 'reported_by', 'updated_by')
+            .select_related('laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by')
             .order_by('-created_at')
         )
 

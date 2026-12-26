@@ -1,7 +1,10 @@
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from apps.departments.models import Department, Laboratory
+from apps.inventory.models import Resource, ResourceCategory
 from apps.maintenance.models import MaintenanceTicket
 from apps.maintenance.services import TERMINAL_TICKET_STATUSES
 from apps.users.models import User
@@ -318,3 +321,150 @@ class FacultyDepartmentScopingTests(TestCase):
         self.assertContains(resp, 'Open Maintenance Tickets')
         self.assertContains(resp, 'View All (0)')
         self.assertContains(resp, 'No open maintenance tickets for your assigned laboratories.')
+
+    def _create_lab_resources_and_cse_incharge(self):
+        category, _ = ResourceCategory.objects.get_or_create(
+            slug='computer-equipment',
+            defaults={'name': 'Computer Equipment'},
+        )
+        res_aiml = Resource.objects.create(
+            name='AIML Workstation',
+            asset_tag='BIT-AIML-6B2C1-01',
+            category=category,
+            laboratory=self.lab_aiml,
+            quantity=1,
+            available_quantity=1,
+            status=Resource.ResourceStatus.AVAILABLE,
+            condition=Resource.Condition.GOOD,
+            storage_location='Room 721A',
+        )
+        res_cse = Resource.objects.create(
+            name='CSE Workstation',
+            asset_tag='BIT-CSE-6B2C1-01',
+            category=category,
+            laboratory=self.lab_cse,
+            quantity=1,
+            available_quantity=1,
+            status=Resource.ResourceStatus.AVAILABLE,
+            condition=Resource.Condition.GOOD,
+            storage_location='Room 301',
+        )
+        incharge_cse = User.objects.create_user(
+            username='core_sc_ic_cse',
+            email='core_sc_ic_cse@college.edu',
+            university_id='STF-SC-CSE',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept_cse,
+            must_change_password=False,
+        )
+        self.lab_cse.in_charge = incharge_cse
+        self.lab_cse.save(update_fields=['in_charge'])
+        return res_aiml, res_cse, incharge_cse
+
+    def test_mismatched_lab_and_resource_ticket_follows_effective_laboratory(self):
+        _res_aiml, res_cse, incharge_cse = self._create_lab_resources_and_cse_incharge()
+        MaintenanceTicket.objects.bulk_create([
+            MaintenanceTicket(
+                ticket_number='MNT-6B2C1-MIS',
+                laboratory=self.lab_aiml,
+                resource=res_cse,
+                category=MaintenanceTicket.ProblemCategory.DESKTOP,
+                reported_by=self.student,
+                title='Mismatched Lab/Resource Dashboard Ticket',
+                description='Direct lab is AIML; resource belongs to CSE.',
+                status=MaintenanceTicket.MaintenanceStatus.OPEN,
+            ),
+        ])
+
+        # AIML faculty sees and counts the mismatched row (direct laboratory takes precedence)
+        self.client.force_login(self.faculty_aiml)
+        aiml_fac_resp = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(aiml_fac_resp.status_code, 200)
+        self.assertEqual(aiml_fac_resp.context['open_complaints_count'], 2)
+        self.assertEqual(aiml_fac_resp.context['total_complaints_count'], 5)
+        self.assertContains(aiml_fac_resp, 'MNT-6B2C1-MIS')
+
+        # CSE faculty must NOT see or count the mismatched row
+        self.client.force_login(self.faculty_cse)
+        cse_fac_resp = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(cse_fac_resp.status_code, 200)
+        self.assertEqual(cse_fac_resp.context['open_complaints_count'], 1)
+        self.assertEqual(cse_fac_resp.context['total_complaints_count'], 1)
+        self.assertNotContains(cse_fac_resp, 'MNT-6B2C1-MIS')
+
+        # AIML in-charge sees and counts the mismatched row
+        self.client.force_login(self.incharge_aiml)
+        aiml_ic_resp = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(aiml_ic_resp.status_code, 200)
+        self.assertEqual(aiml_ic_resp.context['open_tickets_count'], 2)
+        self.assertContains(aiml_ic_resp, 'MNT-6B2C1-MIS')
+
+        # CSE in-charge must NOT see or count the mismatched row
+        self.client.force_login(incharge_cse)
+        cse_ic_resp = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(cse_ic_resp.status_code, 200)
+        self.assertEqual(cse_ic_resp.context['open_tickets_count'], 1)
+        self.assertNotContains(cse_ic_resp, 'MNT-6B2C1-MIS')
+
+    def test_resource_only_ticket_renders_resource_laboratory_without_n_plus_one(self):
+        res_aiml, _res_cse, _incharge_cse = self._create_lab_resources_and_cse_incharge()
+
+        def _bulk_add_resource_only(ticket_number, title):
+            MaintenanceTicket.objects.bulk_create([
+                MaintenanceTicket(
+                    ticket_number=ticket_number,
+                    laboratory=None,
+                    resource=res_aiml,
+                    category=MaintenanceTicket.ProblemCategory.DESKTOP,
+                    reported_by=self.student,
+                    title=title,
+                    description='Direct laboratory is NULL; derived from resource.',
+                    status=MaintenanceTicket.MaintenanceStatus.OPEN,
+                ),
+            ])
+
+        _bulk_add_resource_only('MNT-6B2C1-RO1', 'Resource Only Ticket 1')
+
+        # Verify fallback rendering and baseline query counts with 1 resource-only ticket
+        targets = [
+            (self.student, reverse('core:student_dashboard')),
+            (self.faculty_aiml, reverse('core:faculty_dashboard')),
+            (self.incharge_aiml, reverse('core:lab_incharge_dashboard')),
+            (self.faculty_aiml, reverse('maintenance:faculty_reports')),
+            (self.student, reverse('maintenance:student_list')),
+        ]
+        baseline_queries = {}
+        for user, url in targets:
+            self.client.force_login(user)
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, 'MNT-6B2C1-RO1')
+            self.assertContains(resp, self.lab_aiml.name)
+            row_start = resp.content.decode().find('MNT-6B2C1-RO1')
+            row_end = resp.content.decode().find('</tr>', row_start)
+            self.assertIn(self.lab_aiml.name, resp.content.decode()[row_start:row_end])
+            baseline_queries[url] = len(ctx)
+
+        # Verify counts on dashboards and faculty reports
+        self.client.force_login(self.faculty_aiml)
+        fac_dash = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(fac_dash.context['open_complaints_count'], 2)
+        self.assertEqual(fac_dash.context['total_complaints_count'], 5)
+        fac_reports = self.client.get(reverse('maintenance:faculty_reports'))
+        self.assertEqual(fac_reports.context['department_labs'][0].open_tickets_count, 2)
+
+        self.client.force_login(self.incharge_aiml)
+        ic_dash = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(ic_dash.context['open_tickets_count'], 2)
+
+        # Add 2 more resource-only tickets and verify query counts do NOT grow (no N+1)
+        _bulk_add_resource_only('MNT-6B2C1-RO2', 'Resource Only Ticket 2')
+        _bulk_add_resource_only('MNT-6B2C1-RO3', 'Resource Only Ticket 3')
+        for user, url in targets:
+            self.client.force_login(user)
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(len(ctx), baseline_queries[url], msg=f'Query count grew for {url}')
