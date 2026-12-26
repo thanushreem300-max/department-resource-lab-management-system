@@ -78,7 +78,7 @@ class StudentProblemReportForm(forms.Form):
 
 
 class ComplaintStatusUpdateForm(forms.Form):
-    """Form for Lab In-Charge / Admin to update complaint status and resolution remarks."""
+    """Form for Lab In-Charge / Admin to update complaint status, severity, and remarks."""
 
     ALLOWED_STATUS_CHOICES = [
         (MaintenanceTicket.MaintenanceStatus.OPEN, 'Open'),
@@ -90,6 +90,11 @@ class ComplaintStatusUpdateForm(forms.Form):
     status = forms.ChoiceField(
         choices=ALLOWED_STATUS_CHOICES,
         label='Status',
+    )
+    severity = forms.ChoiceField(
+        choices=MaintenanceTicket.Severity.choices,
+        label='Severity',
+        required=False,
     )
     resolution_remarks = forms.CharField(
         required=False,

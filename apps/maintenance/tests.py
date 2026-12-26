@@ -2761,3 +2761,380 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             self.assertIn('Asha Rao', rendered_detail)
             self.assertNotIn(named_reporter.university_id, rendered_detail)
             self.assertNotIn(named_reporter.email, rendered_detail)
+
+    def test_stage_6b2b3_ticket_severity_permissions_service_audit_ui_and_filter(self):
+        # 1. Student submission creates tickets with default MEDIUM severity and ignores forged severity
+        self.client.force_login(self.student_one)
+        report_url = reverse('maintenance:report_problem')
+        report_get = self.client.get(report_url)
+        self.assertEqual(report_get.status_code, 200)
+        self.assertNotContains(report_get, 'name="severity"')
+        self.assertNotContains(report_get, 'id_severity')
+
+        submit_resp = self.client.post(
+            report_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.AC,
+                'resource': '',
+                'title': 'Default Severity AC Ticket',
+                'description': 'Checking default MEDIUM severity.',
+                'severity': MaintenanceTicket.Severity.CRITICAL,  # forged by student
+            },
+        )
+        self.assertRedirects(submit_resp, reverse('maintenance:student_list'))
+        ticket_a = MaintenanceTicket.objects.get(title='Default Severity AC Ticket')
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.MEDIUM)
+        self.assertIsNone(ticket_a.status_updated_at)
+
+        ticket_b = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_b,
+            category=MaintenanceTicket.ProblemCategory.PROJECTOR,
+            title='Lab B Severity Ticket',
+            description='Cross-lab guard check.',
+        )
+        self.assertEqual(ticket_b.severity, MaintenanceTicket.Severity.MEDIUM)
+
+        # Create tickets for all 4 severities in Lab A for badge + filter checks
+        low_t = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.KEYBOARD_MOUSE,
+            title='Low Sev Ticket',
+            description='Minor label wear.',
+        )
+        med_t = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.INTERNET_WIFI,
+            title='Medium Sev Ticket',
+            description='Intermittent latency.',
+        )
+        high_t = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            title='High Sev Ticket',
+            description='System inoperable.',
+        )
+        crit_t = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.ELECTRICAL_POWER,
+            title='Critical Sev Ticket',
+            description='Sparking socket.',
+        )
+
+        detail_a = reverse('maintenance:ticket_detail', args=[ticket_a.pk])
+        detail_b = reverse('maintenance:ticket_detail', args=[ticket_b.pk])
+        list_url = reverse('maintenance:ticket_list')
+
+        # 2. LAB_INCHARGE can update severity on assigned lab (severity-only preserves status_updated_at/resolved_at)
+        self.client.force_login(self.incharge_a)
+        update_maintenance_ticket_status(
+            ticket=low_t,
+            actor=self.incharge_a,
+            status=low_t.status,
+            severity=MaintenanceTicket.Severity.LOW,
+        )
+        update_maintenance_ticket_status(
+            ticket=high_t,
+            actor=self.incharge_a,
+            status=high_t.status,
+            severity=MaintenanceTicket.Severity.HIGH,
+        )
+        update_maintenance_ticket_status(
+            ticket=crit_t,
+            actor=self.incharge_a,
+            status=crit_t.status,
+            severity=MaintenanceTicket.Severity.CRITICAL,
+        )
+
+        audit_before = AuditLog.objects.count()
+        ic_post = self.client.post(
+            detail_a,
+            {
+                'status': ticket_a.status,
+                'severity': MaintenanceTicket.Severity.HIGH,
+                'resolution_remarks': '',
+            },
+            follow=True,
+        )
+        self.assertEqual(ic_post.status_code, 200)
+        ticket_a.refresh_from_db()
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.HIGH)
+        self.assertIsNone(ticket_a.status_updated_at)
+        self.assertIsNone(ticket_a.resolved_at)
+        self.assertEqual(AuditLog.objects.count(), audit_before + 1)
+        sev_audit = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(sev_audit.action, AuditLog.AuditAction.UPDATE)
+        self.assertEqual(sev_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.MEDIUM)
+        self.assertEqual(sev_audit.changes.get('new_severity'), MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(sev_audit.changes.get('previous_status'), MaintenanceTicket.MaintenanceStatus.OPEN)
+        self.assertEqual(sev_audit.changes.get('new_status'), MaintenanceTicket.MaintenanceStatus.OPEN)
+
+        # 9. Unchanged severity (HTTP + service) creates no duplicate audit event
+        audit_noop = AuditLog.objects.count()
+        noop_post = self.client.post(
+            detail_a,
+            {
+                'status': ticket_a.status,
+                'severity': MaintenanceTicket.Severity.HIGH,
+                'resolution_remarks': '',
+            },
+            follow=True,
+        )
+        self.assertEqual(noop_post.status_code, 200)
+        self.assertEqual(AuditLog.objects.count(), audit_noop)
+        update_maintenance_ticket_status(
+            ticket=ticket_a,
+            actor=self.incharge_a,
+            status=ticket_a.status,
+            severity=MaintenanceTicket.Severity.HIGH,
+        )
+        self.assertEqual(AuditLog.objects.count(), audit_noop)
+
+        # 3. LAB_INCHARGE cannot update another lab's ticket (HTTP 403 + service PermissionDenied)
+        self.assertEqual(
+            self.client.post(
+                detail_b,
+                {
+                    'status': ticket_b.status,
+                    'severity': MaintenanceTicket.Severity.CRITICAL,
+                    'resolution_remarks': '',
+                },
+            ).status_code,
+            403,
+        )
+        with self.assertRaises(PermissionDenied):
+            update_maintenance_ticket_status(
+                ticket=ticket_b,
+                actor=self.incharge_a,
+                status=ticket_b.status,
+                severity=MaintenanceTicket.Severity.CRITICAL,
+            )
+        ticket_b.refresh_from_db()
+        self.assertEqual(ticket_b.severity, MaintenanceTicket.Severity.MEDIUM)
+
+        # 4. ADMIN can update severity (HTTP POST)
+        self.client.force_login(self.admin)
+        admin_post = self.client.post(
+            detail_b,
+            {
+                'status': ticket_b.status,
+                'severity': MaintenanceTicket.Severity.CRITICAL,
+                'resolution_remarks': '',
+            },
+            follow=True,
+        )
+        self.assertEqual(admin_post.status_code, 200)
+        ticket_b.refresh_from_db()
+        self.assertEqual(ticket_b.severity, MaintenanceTicket.Severity.CRITICAL)
+        admin_audit = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(admin_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.MEDIUM)
+        self.assertEqual(admin_audit.changes.get('new_severity'), MaintenanceTicket.Severity.CRITICAL)
+
+        # 5. Superuser can update severity (HTTP POST)
+        self.client.force_login(self.superuser)
+        sup_post = self.client.post(
+            detail_b,
+            {
+                'status': ticket_b.status,
+                'severity': MaintenanceTicket.Severity.LOW,
+                'resolution_remarks': '',
+            },
+            follow=True,
+        )
+        self.assertEqual(sup_post.status_code, 200)
+        ticket_b.refresh_from_db()
+        self.assertEqual(ticket_b.severity, MaintenanceTicket.Severity.LOW)
+
+        # 6. FACULTY (even when designated department HOD) cannot update severity
+        dept = self.lab_a.department
+        dept.hod = self.faculty
+        dept.save(update_fields=['hod'])
+        self.client.force_login(self.faculty)
+        self.assertEqual(
+            self.client.post(
+                detail_a,
+                {
+                    'status': ticket_a.status,
+                    'severity': MaintenanceTicket.Severity.CRITICAL,
+                    'resolution_remarks': '',
+                },
+            ).status_code,
+            403,
+        )
+        with self.assertRaises(PermissionDenied):
+            update_maintenance_ticket_status(
+                ticket=ticket_a,
+                actor=self.faculty,
+                status=ticket_a.status,
+                severity=MaintenanceTicket.Severity.CRITICAL,
+            )
+        fac_reports = self.client.get(reverse('maintenance:faculty_reports'))
+        self.assertEqual(fac_reports.status_code, 200)
+        self.assertNotContains(fac_reports, 'name="severity"')
+
+        # 7. STUDENT cannot update severity (HTTP 403 + service PermissionDenied)
+        self.client.force_login(self.student_one)
+        self.assertEqual(
+            self.client.post(
+                detail_a,
+                {
+                    'status': ticket_a.status,
+                    'severity': MaintenanceTicket.Severity.CRITICAL,
+                    'resolution_remarks': '',
+                },
+            ).status_code,
+            403,
+        )
+        with self.assertRaises(PermissionDenied):
+            update_maintenance_ticket_status(
+                ticket=ticket_a,
+                actor=self.student_one,
+                status=ticket_a.status,
+                severity=MaintenanceTicket.Severity.CRITICAL,
+            )
+        stu_list = self.client.get(reverse('maintenance:student_list'))
+        stu_detail = self.client.get(reverse('maintenance:student_detail', args=[ticket_a.pk]))
+        self.assertNotContains(stu_list, 'name="severity"')
+        self.assertNotContains(stu_detail, 'name="severity"')
+
+        # 8. Invalid severity values are rejected (service + HTTP POST)
+        self.client.force_login(self.incharge_a)
+        audit_before_invalid = AuditLog.objects.count()
+        for bad_sev in ('', 'EXTREME', 'high'):
+            with self.assertRaises(ValidationError) as ctx:
+                update_maintenance_ticket_status(
+                    ticket=ticket_a,
+                    actor=self.incharge_a,
+                    status=ticket_a.status,
+                    severity=bad_sev,
+                )
+            self.assertIn('severity', ctx.exception.message_dict)
+        bad_post = self.client.post(
+            detail_a,
+            {
+                'status': ticket_a.status,
+                'severity': 'INVALID_LEVEL',
+                'resolution_remarks': '',
+            },
+        )
+        self.assertEqual(bad_post.status_code, 200)
+        self.assertIn('severity', bad_post.context['form'].errors)
+        ticket_a.refresh_from_db()
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(AuditLog.objects.count(), audit_before_invalid)
+
+        # 11. AuditLog failure rolls back severity update
+        with patch('apps.maintenance.services.log_audit_event', side_effect=RuntimeError('audit boom')):
+            with self.assertRaises(RuntimeError):
+                update_maintenance_ticket_status(
+                    ticket=ticket_a,
+                    actor=self.incharge_a,
+                    status=ticket_a.status,
+                    severity=MaintenanceTicket.Severity.CRITICAL,
+                )
+        ticket_a.refresh_from_db()
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.HIGH)
+
+        # 12. Severity badges render on ticket_list and ticket_detail for all 4 levels
+        list_resp = self.client.get(list_url)
+        self.assertEqual(list_resp.status_code, 200)
+        for badge_class, badge_label in (
+            ('bg-secondary', 'Low'),
+            ('bg-info text-dark', 'Medium'),
+            ('bg-warning text-dark', 'High'),
+            ('bg-danger', 'Critical'),
+        ):
+            self.assertContains(list_resp, f'<span class="badge {badge_class} badge-status"')
+            self.assertContains(list_resp, f'>{badge_label}</span>')
+
+        for t_obj, badge_class, badge_label in (
+            (low_t, 'bg-secondary', 'Low'),
+            (med_t, 'bg-info text-dark', 'Medium'),
+            (high_t, 'bg-warning text-dark', 'High'),
+            (crit_t, 'bg-danger', 'Critical'),
+        ):
+            d_resp = self.client.get(reverse('maintenance:ticket_detail', args=[t_obj.pk]))
+            self.assertEqual(d_resp.status_code, 200)
+            self.assertContains(d_resp, f'<span class="badge {badge_class} badge-status">{badge_label}</span>')
+            self.assertContains(d_resp, t_obj.get_severity_display())
+
+        # 13. Defensive render_to_string: severity edit control is hidden for Student & Faculty
+        rf = RequestFactory()
+        for ro_user in (self.faculty, self.student_one):
+            req = rf.get(detail_a)
+            req.user = ro_user
+            rendered = render_to_string(
+                'maintenance/ticket_detail.html',
+                {
+                    'user': ro_user,
+                    'ticket': ticket_a,
+                    'form': ComplaintStatusUpdateForm(
+                        current_status=ticket_a.status,
+                        initial={'status': ticket_a.status, 'severity': ticket_a.severity},
+                    ),
+                    'is_terminal_status': False,
+                },
+                request=req,
+            )
+            self.assertNotIn('name="severity"', rendered)
+            self.assertNotIn('name="status"', rendered)
+            self.assertIn('Read-only view.', rendered)
+
+        # 14. Valid ?severity= filtering works
+        self.client.force_login(self.incharge_a)
+        crit_filter = self.client.get(list_url, {'severity': MaintenanceTicket.Severity.CRITICAL})
+        self.assertEqual(crit_filter.status_code, 200)
+        self.assertEqual({t.pk for t in crit_filter.context['tickets']}, {crit_t.pk})
+
+        high_filter = self.client.get(list_url, {'severity': MaintenanceTicket.Severity.HIGH})
+        self.assertEqual(high_filter.status_code, 200)
+        self.assertEqual({t.pk for t in high_filter.context['tickets']}, {ticket_a.pk, high_t.pk})
+
+        # 15. Invalid ?severity= filtering is ignored safely (no error, all accessible tickets returned)
+        invalid_filter = self.client.get(list_url, {'severity': 'UNKNOWN_SEV'})
+        self.assertEqual(invalid_filter.status_code, 200)
+        self.assertEqual(
+            {t.pk for t in invalid_filter.context['tickets']},
+            {ticket_a.pk, low_t.pk, med_t.pk, high_t.pk, crit_t.pk},
+        )
+
+        # 16. Status-only update (without severity arg) leaves severity unchanged and omits severity keys from audit
+        status_only = update_maintenance_ticket_status(
+            ticket=ticket_a,
+            actor=self.incharge_a,
+            status=MaintenanceTicket.MaintenanceStatus.IN_PROGRESS,
+            resolution_remarks='Investigating fan.',
+        )
+        self.assertEqual(status_only.severity, MaintenanceTicket.Severity.HIGH)
+        self.assertIsNotNone(status_only.status_updated_at)
+        status_audit = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(status_audit.changes.get('previous_status'), MaintenanceTicket.MaintenanceStatus.OPEN)
+        self.assertEqual(status_audit.changes.get('new_status'), MaintenanceTicket.MaintenanceStatus.IN_PROGRESS)
+        self.assertNotIn('previous_severity', status_audit.changes)
+        self.assertNotIn('new_severity', status_audit.changes)
+
+        # Combined status + severity transition into RESOLVED sets both + resolved_at cleanly
+        resolved_resp = self.client.post(
+            detail_a,
+            {
+                'status': MaintenanceTicket.MaintenanceStatus.RESOLVED,
+                'severity': MaintenanceTicket.Severity.MEDIUM,
+                'resolution_remarks': 'Replaced capacitor.',
+            },
+            follow=True,
+        )
+        self.assertEqual(resolved_resp.status_code, 200)
+        ticket_a.refresh_from_db()
+        self.assertEqual(ticket_a.status, MaintenanceTicket.MaintenanceStatus.RESOLVED)
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.MEDIUM)
+        self.assertIsNotNone(ticket_a.resolved_at)
+        combo_audit = AuditLog.objects.order_by('-timestamp').first()
+        self.assertEqual(combo_audit.changes.get('previous_status'), MaintenanceTicket.MaintenanceStatus.IN_PROGRESS)
+        self.assertEqual(combo_audit.changes.get('new_status'), MaintenanceTicket.MaintenanceStatus.RESOLVED)
+        self.assertEqual(combo_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(combo_audit.changes.get('new_severity'), MaintenanceTicket.Severity.MEDIUM)

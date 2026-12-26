@@ -156,6 +156,7 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
         raw_lab = (self.request.GET.get('laboratory') or '').strip()
         status_filter = (self.request.GET.get('status') or '').strip()
         category_filter = (self.request.GET.get('category') or '').strip()
+        severity_filter = (self.request.GET.get('severity') or '').strip()
         self._invalid_lab_filter = False
 
         if raw_lab:
@@ -171,6 +172,8 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
             queryset = queryset.filter(status=status_filter)
         if category_filter in MaintenanceTicket.ProblemCategory.values:
             queryset = queryset.filter(category=category_filter)
+        if severity_filter in MaintenanceTicket.Severity.values:
+            queryset = queryset.filter(severity=severity_filter)
         return queryset
 
     def get_context_data(self, **kwargs):
@@ -185,9 +188,11 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
             'laboratories': labs,
             'status_choices': MaintenanceTicket.MaintenanceStatus.choices,
             'category_choices': MaintenanceTicket.ProblemCategory.choices,
+            'severity_choices': MaintenanceTicket.Severity.choices,
             'selected_laboratory': (self.request.GET.get('laboratory') or '').strip(),
             'selected_status': (self.request.GET.get('status') or '').strip(),
             'selected_category': (self.request.GET.get('category') or '').strip(),
+            'selected_severity': (self.request.GET.get('severity') or '').strip(),
             'invalid_laboratory': getattr(self, '_invalid_lab_filter', False),
         })
         return context
@@ -227,6 +232,7 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
                 current_status=self.object.status,
                 initial={
                     'status': self.object.status,
+                    'severity': self.object.severity,
                     'resolution_remarks': self.object.resolution_remarks,
                 },
             )
@@ -237,6 +243,7 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
         self.object = self.get_object()
         previous_status = self.object.status
         previous_remarks = (self.object.resolution_remarks or '').strip()
+        previous_severity = self.object.severity
 
         form = ComplaintStatusUpdateForm(request.POST, current_status=previous_status)
         if not form.is_valid():
@@ -244,6 +251,7 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
             return self.render_to_response(context)
 
         new_status = form.cleaned_data['status']
+        new_severity = form.cleaned_data.get('severity') or None
         remarks = form.cleaned_data['resolution_remarks']
 
         try:
@@ -252,15 +260,30 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
                 actor=request.user,
                 status=new_status,
                 resolution_remarks=remarks,
+                severity=new_severity,
                 request=request,
             )
         except ValidationError as exc:
             _attach_validation_error(form, exc)
             return self.render_to_response(self.get_context_data(form=form))
 
-        if updated.status == previous_status and (updated.resolution_remarks or '').strip() == previous_remarks:
+        status_changed = updated.status != previous_status
+        remarks_changed = (updated.resolution_remarks or '').strip() != previous_remarks
+        severity_changed = updated.severity != previous_severity
+
+        if not status_changed and not remarks_changed and not severity_changed:
             messages.info(request, f'No changes were made to complaint {updated.ticket_number}.')
-        elif updated.status == previous_status:
+        elif status_changed:
+            messages.success(
+                request,
+                f'Complaint {updated.ticket_number} updated to {updated.get_status_display()}.',
+            )
+        elif severity_changed and not remarks_changed:
+            messages.success(
+                request,
+                f'Severity updated to {updated.get_severity_display()} for complaint {updated.ticket_number}.',
+            )
+        elif remarks_changed and not severity_changed:
             messages.success(
                 request,
                 f'Resolution remarks updated for complaint {updated.ticket_number}.',
@@ -268,7 +291,7 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
         else:
             messages.success(
                 request,
-                f'Complaint {updated.ticket_number} updated to {updated.get_status_display()}.',
+                f'Complaint {updated.ticket_number} updated successfully.',
             )
         return redirect('maintenance:ticket_detail', pk=updated.pk)
 

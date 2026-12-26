@@ -11,6 +11,7 @@ from apps.users.models import User
 from apps.users.permissions import user_can_manage_laboratory
 
 _STATUS = MaintenanceTicket.MaintenanceStatus
+_SEVERITY = MaintenanceTicket.Severity
 _MAX_TICKET_NUMBER_RETRIES = 3
 
 TERMINAL_TICKET_STATUSES = (
@@ -225,14 +226,16 @@ def update_maintenance_ticket_status(
     actor,
     status: str,
     resolution_remarks: str = '',
+    severity: str | None = None,
     request=None,
 ) -> MaintenanceTicket:
     """
-    Atomically update a maintenance ticket's status and/or resolution remarks with audit logging.
+    Atomically update a maintenance ticket's status, severity, and/or resolution remarks
+    with audit logging.
 
     - Locks the ticket row with select_for_update(of=('self',)).
-    - Enforces ALLOWED_TICKET_TRANSITIONS (terminal statuses allow remarks-only updates).
-    - Remarks-only updates do not alter status_updated_at or resolved_at.
+    - Enforces ALLOWED_TICKET_TRANSITIONS (terminal statuses allow remarks/severity-only updates).
+    - Remarks-only and severity-only updates do not alter status_updated_at or resolved_at.
     - Identical no-op updates perform no database write and create no audit entry.
     """
     if ticket is None or not getattr(ticket, 'pk', None):
@@ -241,6 +244,8 @@ def update_maintenance_ticket_status(
         raise PermissionDenied("Authentication is required to manage maintenance tickets.")
     if status not in _STATUS.values:
         raise ValidationError({'status': "Select a valid maintenance ticket status."})
+    if severity is not None and severity not in _SEVERITY.values:
+        raise ValidationError({'severity': "Select a valid severity level."})
 
     clean_remarks = (resolution_remarks or '').strip()
 
@@ -254,6 +259,7 @@ def update_maintenance_ticket_status(
 
         previous_status = locked.status
         previous_remarks = (locked.resolution_remarks or '').strip()
+        previous_severity = locked.severity
         allowed_next = get_allowed_next_statuses(previous_status)
         if status not in allowed_next:
             raise ValidationError({
@@ -265,7 +271,8 @@ def update_maintenance_ticket_status(
 
         status_changed = status != previous_status
         remarks_changed = clean_remarks != previous_remarks
-        if not status_changed and not remarks_changed:
+        severity_changed = severity is not None and severity != previous_severity
+        if not status_changed and not remarks_changed and not severity_changed:
             return locked
 
         if (
@@ -281,7 +288,8 @@ def update_maintenance_ticket_status(
             })
 
         if (
-            not status_changed
+            remarks_changed
+            and not status_changed
             and is_terminal_ticket_status(previous_status)
             and not clean_remarks
         ):
@@ -297,6 +305,9 @@ def update_maintenance_ticket_status(
         if remarks_changed:
             locked.resolution_remarks = clean_remarks
             update_fields.append('resolution_remarks')
+        if severity_changed:
+            locked.severity = severity
+            update_fields.append('severity')
         if status_changed:
             now = timezone.now()
             locked.status = status
@@ -315,6 +326,9 @@ def update_maintenance_ticket_status(
             'new_status': locked.status,
             'remarks_changed': remarks_changed,
         }
+        if severity_changed:
+            changes['previous_severity'] = previous_severity
+            changes['new_severity'] = locked.severity
         if remarks_changed:
             changes['resolution_remarks'] = clean_remarks
 
@@ -328,6 +342,7 @@ def update_maintenance_ticket_status(
 
     for field_name in (
         'status',
+        'severity',
         'resolution_remarks',
         'updated_by',
         'updated_at',

@@ -21,7 +21,7 @@
 
 <div class="drlms-card p-3 mb-4">
     <form method="get" class="row g-2 align-items-end">
-        <div class="col-md-4">
+        <div class="col-md-3">
             <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
             <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
                 <option value="">All Accessible Laboratories</option>
@@ -32,7 +32,7 @@
                 {% endfor %}
             </select>
         </div>
-        <div class="col-md-4">
+        <div class="col-md-3">
             <label for="id_category" class="form-label small fw-semibold text-muted">Category</label>
             <select id="id_category" name="category" class="form-select form-select-sm">
                 <option value="">All Categories</option>
@@ -41,7 +41,16 @@
                 {% endfor %}
             </select>
         </div>
-        <div class="col-md-4">
+        <div class="col-md-3">
+            <label for="id_severity" class="form-label small fw-semibold text-muted">Severity</label>
+            <select id="id_severity" name="severity" class="form-select form-select-sm">
+                <option value="">All Severities</option>
+                {% for val, label in severity_choices %}
+                    <option value="{{ val }}" {% if selected_severity == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
             <label for="id_status" class="form-label small fw-semibold text-muted">Status</label>
             <select id="id_status" name="status" class="form-select form-select-sm">
                 <option value="">All Statuses</option>
@@ -83,6 +92,7 @@
                     <th>Equipment</th>
                     <th>Problem</th>
                     <th>Reported By</th>
+                    <th>Severity</th>
                     <th>Status</th>
                     <th>Resolution Remarks</th>
                     <th>Updated By</th>
@@ -115,6 +125,17 @@
                             {% else %}&mdash;{% endif %}
                         </td>
                         <td>
+                            {% if ticket.severity == 'CRITICAL' %}
+                                <span class="badge bg-danger badge-status" title="{{ ticket.get_severity_display }}">Critical</span>
+                            {% elif ticket.severity == 'HIGH' %}
+                                <span class="badge bg-warning text-dark badge-status" title="{{ ticket.get_severity_display }}">High</span>
+                            {% elif ticket.severity == 'MEDIUM' %}
+                                <span class="badge bg-info text-dark badge-status" title="{{ ticket.get_severity_display }}">Medium</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status" title="{{ ticket.get_severity_display }}">Low</span>
+                            {% endif %}
+                        </td>
+                        <td>
                             {% if ticket.status == 'RESOLVED' %}
                                 <span class="badge bg-success badge-status">{{ ticket.get_status_display }}</span>
                             {% elif ticket.status == 'UNABLE_TO_RESOLVE' or ticket.status == 'SCRAPPED' %}
@@ -140,7 +161,7 @@
                     </tr>
                 {% empty %}
                     <tr>
-                        <td colspan="10" class="text-center text-muted py-4 small">No laboratory complaints or maintenance tickets recorded.</td>
+                        <td colspan="11" class="text-center text-muted py-4 small">No laboratory complaints or maintenance tickets recorded.</td>
                     </tr>
                 {% endfor %}
             </tbody>
