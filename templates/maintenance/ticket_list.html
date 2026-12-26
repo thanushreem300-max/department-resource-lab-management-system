@@ -108,7 +108,10 @@
                         </td>
                         <td class="small">
                             {% if ticket.reported_by %}
-                                {{ ticket.reported_by.university_id }}
+                                {{ ticket.reported_by.get_full_name|default:ticket.reported_by.username }}
+                                {% if user.is_admin_or_hod or user.is_superuser %}
+                                    <span class="text-muted">({{ ticket.reported_by.university_id }})</span>
+                                {% endif %}
                             {% else %}&mdash;{% endif %}
                         </td>
                         <td>

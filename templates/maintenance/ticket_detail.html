@@ -44,7 +44,10 @@
                     <dt class="col-sm-4 text-muted mb-2">Reported By</dt>
                     <dd class="col-sm-8 mb-2">
                         {% if ticket.reported_by %}
-                            {{ ticket.reported_by.get_full_name|default:ticket.reported_by.username }} ({{ ticket.reported_by.university_id }})
+                            {{ ticket.reported_by.get_full_name|default:ticket.reported_by.username }}
+                            {% if user.is_admin_or_hod or user.is_superuser %}
+                                ({{ ticket.reported_by.university_id }})
+                            {% endif %}
                         {% else %}&mdash;{% endif %}
                     </dd>
 

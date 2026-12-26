@@ -22,6 +22,7 @@ from apps.maintenance.admin import (
     MaintenanceTicketAdminForm,
     RepairHistoryInline,
 )
+from apps.maintenance.forms import ComplaintStatusUpdateForm
 from apps.maintenance.models import MaintenanceTicket, RepairHistory
 from apps.maintenance.services import (
     TERMINAL_TICKET_STATUSES,
@@ -2577,3 +2578,186 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertTrue(MaintenanceTicket.objects.filter(pk=unprotected_ticket.pk).exists())
         self.assertTrue(RepairHistory.objects.filter(pk=repair.pk).exists())
         self.assertEqual(AuditLog.objects.filter(action=AuditLog.AuditAction.DELETE).count(), audit_before)
+
+    def test_stage_6b2b2_reporter_usn_privacy_and_display_name_fallback(self):
+        # Distinct reporter with full name set
+        named_reporter = User.objects.create_user(
+            username='b2b2_named_rep',
+            email='b2b2_named@college.edu',
+            university_id='1BI22AI888',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.lab_a.department,
+            first_name='Asha',
+            last_name='Rao',
+            must_change_password=False,
+        )
+        # Reporter with blank first/last name -> falls back to username
+        blank_reporter = User.objects.create_user(
+            username='b2b2_blank_rep',
+            email='b2b2_blank@college.edu',
+            university_id='1BI22AI889',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.lab_a.department,
+            first_name='',
+            last_name='',
+            must_change_password=False,
+        )
+        # Reporter with whitespace-only first/last name -> falls back to username
+        ws_reporter = User.objects.create_user(
+            username='b2b2_ws_rep',
+            email='b2b2_ws@college.edu',
+            university_id='1BI22AI890',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.lab_a.department,
+            first_name='   ',
+            last_name='  ',
+            must_change_password=False,
+        )
+
+        named_ticket = create_maintenance_ticket(
+            actor=named_reporter,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.AC,
+            title='Named Reporter Ticket',
+            description='AC cooling issue.',
+        )
+        blank_ticket = create_maintenance_ticket(
+            actor=blank_reporter,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.PROJECTOR,
+            title='Blank Name Reporter Ticket',
+            description='Projector flicker.',
+        )
+        ws_ticket = create_maintenance_ticket(
+            actor=ws_reporter,
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.ELECTRICAL_POWER,
+            title='Whitespace Name Reporter Ticket',
+            description='Tube light out.',
+        )
+
+        list_url = reverse('maintenance:ticket_list')
+        named_detail_url = reverse('maintenance:ticket_detail', args=[named_ticket.pk])
+        blank_detail_url = reverse('maintenance:ticket_detail', args=[blank_ticket.pk])
+        ws_detail_url = reverse('maintenance:ticket_detail', args=[ws_ticket.pk])
+
+        # 1. LAB_INCHARGE sees safe display name / username fallback, NEVER reporter USN or email
+        self.client.force_login(self.incharge_a)
+        ic_list = self.client.get(list_url)
+        self.assertEqual(ic_list.status_code, 200)
+        self.assertContains(ic_list, 'Asha Rao')
+        self.assertContains(ic_list, 'b2b2_blank_rep')
+        self.assertContains(ic_list, 'b2b2_ws_rep')
+        for rep in (named_reporter, blank_reporter, ws_reporter):
+            self.assertNotContains(ic_list, rep.university_id)
+            self.assertNotContains(ic_list, rep.email)
+
+        for detail_url, expected_label, rep in (
+            (named_detail_url, 'Asha Rao', named_reporter),
+            (blank_detail_url, 'b2b2_blank_rep', blank_reporter),
+            (ws_detail_url, 'b2b2_ws_rep', ws_reporter),
+        ):
+            ic_detail = self.client.get(detail_url)
+            self.assertEqual(ic_detail.status_code, 200)
+            self.assertContains(ic_detail, expected_label)
+            self.assertNotContains(ic_detail, rep.university_id)
+            self.assertNotContains(ic_detail, rep.email)
+
+        # 2. ADMIN and superuser see display name AND reporter USN, NEVER reporter email
+        for privileged in (self.admin, self.superuser):
+            self.client.force_login(privileged)
+            priv_list = self.client.get(list_url)
+            self.assertEqual(priv_list.status_code, 200)
+            self.assertContains(priv_list, 'Asha Rao')
+            self.assertContains(priv_list, 'b2b2_blank_rep')
+            self.assertContains(priv_list, 'b2b2_ws_rep')
+            for rep in (named_reporter, blank_reporter, ws_reporter):
+                self.assertContains(priv_list, f'({rep.university_id})')
+                self.assertNotContains(priv_list, rep.email)
+
+            for detail_url, expected_label, rep in (
+                (named_detail_url, 'Asha Rao', named_reporter),
+                (blank_detail_url, 'b2b2_blank_rep', blank_reporter),
+                (ws_detail_url, 'b2b2_ws_rep', ws_reporter),
+            ):
+                priv_detail = self.client.get(detail_url)
+                self.assertEqual(priv_detail.status_code, 200)
+                self.assertContains(priv_detail, f'{expected_label}')
+                self.assertContains(priv_detail, f'({rep.university_id})')
+                self.assertNotContains(priv_detail, rep.email)
+
+        # 3. FACULTY live views expose no reporter USN/email; defensive template render hides USN
+        self.client.force_login(self.faculty)
+        for fac_url in (reverse('maintenance:faculty_reports'), reverse('core:faculty_dashboard')):
+            fac_resp = self.client.get(fac_url)
+            self.assertEqual(fac_resp.status_code, 200)
+            for rep in (named_reporter, blank_reporter, ws_reporter):
+                self.assertNotContains(fac_resp, rep.university_id)
+                self.assertNotContains(fac_resp, rep.email)
+
+        # Existing permissions unchanged for faculty & cross-lab in-charge
+        self.assertEqual(self.client.get(list_url).status_code, 403)
+        self.assertEqual(self.client.get(named_detail_url).status_code, 403)
+
+        self.client.force_login(self.incharge_b)
+        self.assertEqual(self.client.get(named_detail_url).status_code, 403)
+
+        # 4. STUDENT live views expose no other student's USN or reporter email; isolation intact
+        self.client.force_login(named_reporter)
+        stu_list = self.client.get(reverse('maintenance:student_list'))
+        self.assertEqual(stu_list.status_code, 200)
+        self.assertNotContains(stu_list, blank_reporter.university_id)
+        self.assertNotContains(stu_list, named_reporter.email)
+
+        stu_detail = self.client.get(reverse('maintenance:student_detail', args=[named_ticket.pk]))
+        self.assertEqual(stu_detail.status_code, 200)
+        self.assertNotContains(stu_detail, blank_reporter.university_id)
+        self.assertNotContains(stu_detail, named_reporter.email)
+
+        self.client.force_login(self.student_two)
+        self.assertEqual(
+            self.client.get(reverse('maintenance:student_detail', args=[named_ticket.pk])).status_code,
+            403,
+        )
+
+        # 5. Defensive render of ticket_list.html and ticket_detail.html for non-privileged roles
+        rf = RequestFactory()
+        for non_priv_user in (self.faculty, self.student_two):
+            list_req = rf.get(list_url)
+            list_req.user = non_priv_user
+            rendered_list = render_to_string(
+                'maintenance/ticket_list.html',
+                {
+                    'user': non_priv_user,
+                    'tickets': [named_ticket, blank_ticket, ws_ticket],
+                    'laboratories': [],
+                    'status_choices': MaintenanceTicket.MaintenanceStatus.choices,
+                    'category_choices': MaintenanceTicket.ProblemCategory.choices,
+                },
+                request=list_req,
+            )
+            self.assertIn('Asha Rao', rendered_list)
+            self.assertIn('b2b2_blank_rep', rendered_list)
+            self.assertIn('b2b2_ws_rep', rendered_list)
+            for rep in (named_reporter, blank_reporter, ws_reporter):
+                self.assertNotIn(rep.university_id, rendered_list)
+                self.assertNotIn(rep.email, rendered_list)
+
+            detail_req = rf.get(named_detail_url)
+            detail_req.user = non_priv_user
+            rendered_detail = render_to_string(
+                'maintenance/ticket_detail.html',
+                {
+                    'user': non_priv_user,
+                    'ticket': named_ticket,
+                    'form': ComplaintStatusUpdateForm(current_status=named_ticket.status),
+                    'is_terminal_status': False,
+                },
+                request=detail_req,
+            )
+            self.assertIn('Asha Rao', rendered_detail)
+            self.assertNotIn(named_reporter.university_id, rendered_detail)
+            self.assertNotIn(named_reporter.email, rendered_detail)
