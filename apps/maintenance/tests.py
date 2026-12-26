@@ -2763,6 +2763,17 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             self.assertNotIn(named_reporter.email, rendered_detail)
 
     def test_stage_6b2b3_ticket_severity_permissions_service_audit_ui_and_filter(self):
+        def _latest_ticket_update_audit(ticket_obj):
+            return (
+                AuditLog.objects.filter(
+                    target_model='MaintenanceTicket',
+                    target_object_id=str(ticket_obj.pk),
+                    action=AuditLog.AuditAction.UPDATE,
+                )
+                .order_by('-timestamp')
+                .first()
+            )
+
         # 1. Student submission creates tickets with default MEDIUM severity and ignores forged severity
         self.client.force_login(self.student_one)
         report_url = reverse('maintenance:report_problem')
@@ -2867,7 +2878,8 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertIsNone(ticket_a.status_updated_at)
         self.assertIsNone(ticket_a.resolved_at)
         self.assertEqual(AuditLog.objects.count(), audit_before + 1)
-        sev_audit = AuditLog.objects.order_by('-timestamp').first()
+        sev_audit = _latest_ticket_update_audit(ticket_a)
+        self.assertIsNotNone(sev_audit)
         self.assertEqual(sev_audit.action, AuditLog.AuditAction.UPDATE)
         self.assertEqual(sev_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.MEDIUM)
         self.assertEqual(sev_audit.changes.get('new_severity'), MaintenanceTicket.Severity.HIGH)
@@ -2931,11 +2943,13 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertEqual(admin_post.status_code, 200)
         ticket_b.refresh_from_db()
         self.assertEqual(ticket_b.severity, MaintenanceTicket.Severity.CRITICAL)
-        admin_audit = AuditLog.objects.order_by('-timestamp').first()
+        admin_audit = _latest_ticket_update_audit(ticket_b)
+        self.assertIsNotNone(admin_audit)
+        self.assertEqual(admin_audit.actor_id, self.admin.pk)
         self.assertEqual(admin_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.MEDIUM)
         self.assertEqual(admin_audit.changes.get('new_severity'), MaintenanceTicket.Severity.CRITICAL)
 
-        # 5. Superuser can update severity (HTTP POST)
+        # 5. Superuser can update severity (HTTP POST) with scoped AuditLog verification
         self.client.force_login(self.superuser)
         sup_post = self.client.post(
             detail_b,
@@ -2949,6 +2963,11 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertEqual(sup_post.status_code, 200)
         ticket_b.refresh_from_db()
         self.assertEqual(ticket_b.severity, MaintenanceTicket.Severity.LOW)
+        sup_audit = _latest_ticket_update_audit(ticket_b)
+        self.assertIsNotNone(sup_audit)
+        self.assertEqual(sup_audit.actor_id, self.superuser.pk)
+        self.assertEqual(sup_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.CRITICAL)
+        self.assertEqual(sup_audit.changes.get('new_severity'), MaintenanceTicket.Severity.LOW)
 
         # 6. FACULTY (even when designated department HOD) cannot update severity
         dept = self.lab_a.department
@@ -3103,6 +3122,48 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             {ticket_a.pk, low_t.pk, med_t.pk, high_t.pk, crit_t.pk},
         )
 
+        # 15b. Combined laboratory / category / status / severity filters and invalid severity with valid filters
+        self.client.force_login(self.admin)
+        combo_crit = self.client.get(
+            list_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.ELECTRICAL_POWER,
+                'status': MaintenanceTicket.MaintenanceStatus.OPEN,
+                'severity': MaintenanceTicket.Severity.CRITICAL,
+            },
+        )
+        self.assertEqual(combo_crit.status_code, 200)
+        self.assertEqual({t.pk for t in combo_crit.context['tickets']}, {crit_t.pk})
+        self.assertEqual(combo_crit.context['selected_laboratory'], str(self.lab_a.pk))
+        self.assertEqual(combo_crit.context['selected_category'], MaintenanceTicket.ProblemCategory.ELECTRICAL_POWER)
+        self.assertEqual(combo_crit.context['selected_status'], MaintenanceTicket.MaintenanceStatus.OPEN)
+        self.assertEqual(combo_crit.context['selected_severity'], MaintenanceTicket.Severity.CRITICAL)
+
+        combo_empty = self.client.get(
+            list_url,
+            {
+                'laboratory': str(self.lab_b.pk),
+                'severity': MaintenanceTicket.Severity.CRITICAL,
+            },
+        )
+        self.assertEqual(combo_empty.status_code, 200)
+        self.assertEqual(list(combo_empty.context['tickets']), [])
+
+        combo_invalid_sev = self.client.get(
+            list_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.DESKTOP,
+                'status': MaintenanceTicket.MaintenanceStatus.OPEN,
+                'severity': 'UNKNOWN_SEV',
+            },
+        )
+        self.assertEqual(combo_invalid_sev.status_code, 200)
+        self.assertEqual({t.pk for t in combo_invalid_sev.context['tickets']}, {high_t.pk})
+
+        self.client.force_login(self.incharge_a)
+
         # 16. Status-only update (without severity arg) leaves severity unchanged and omits severity keys from audit
         status_only = update_maintenance_ticket_status(
             ticket=ticket_a,
@@ -3112,11 +3173,33 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         )
         self.assertEqual(status_only.severity, MaintenanceTicket.Severity.HIGH)
         self.assertIsNotNone(status_only.status_updated_at)
-        status_audit = AuditLog.objects.order_by('-timestamp').first()
+        in_progress_ts = status_only.status_updated_at
+        status_audit = _latest_ticket_update_audit(ticket_a)
+        self.assertIsNotNone(status_audit)
         self.assertEqual(status_audit.changes.get('previous_status'), MaintenanceTicket.MaintenanceStatus.OPEN)
         self.assertEqual(status_audit.changes.get('new_status'), MaintenanceTicket.MaintenanceStatus.IN_PROGRESS)
         self.assertNotIn('previous_severity', status_audit.changes)
         self.assertNotIn('new_severity', status_audit.changes)
+
+        # 16b. Non-terminal severity-only service update with omitted resolution_remarks preserves remarks and timestamp
+        nt_sev_only = update_maintenance_ticket_status(
+            ticket=ticket_a,
+            actor=self.incharge_a,
+            status=MaintenanceTicket.MaintenanceStatus.IN_PROGRESS,
+            severity=MaintenanceTicket.Severity.CRITICAL,
+        )
+        ticket_a.refresh_from_db()
+        self.assertEqual(nt_sev_only.severity, MaintenanceTicket.Severity.CRITICAL)
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.CRITICAL)
+        self.assertEqual(ticket_a.resolution_remarks, 'Investigating fan.')
+        self.assertEqual(ticket_a.status_updated_at, in_progress_ts)
+        self.assertIsNone(ticket_a.resolved_at)
+        nt_sev_audit = _latest_ticket_update_audit(ticket_a)
+        self.assertIsNotNone(nt_sev_audit)
+        self.assertEqual(nt_sev_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(nt_sev_audit.changes.get('new_severity'), MaintenanceTicket.Severity.CRITICAL)
+        self.assertFalse(nt_sev_audit.changes.get('remarks_changed'))
+        self.assertNotIn('resolution_remarks', nt_sev_audit.changes)
 
         # Combined status + severity transition into RESOLVED sets both + resolved_at cleanly
         resolved_resp = self.client.post(
@@ -3133,8 +3216,72 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertEqual(ticket_a.status, MaintenanceTicket.MaintenanceStatus.RESOLVED)
         self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.MEDIUM)
         self.assertIsNotNone(ticket_a.resolved_at)
-        combo_audit = AuditLog.objects.order_by('-timestamp').first()
+        orig_status_ts = ticket_a.status_updated_at
+        orig_resolved_ts = ticket_a.resolved_at
+        combo_audit = _latest_ticket_update_audit(ticket_a)
+        self.assertIsNotNone(combo_audit)
         self.assertEqual(combo_audit.changes.get('previous_status'), MaintenanceTicket.MaintenanceStatus.IN_PROGRESS)
         self.assertEqual(combo_audit.changes.get('new_status'), MaintenanceTicket.MaintenanceStatus.RESOLVED)
-        self.assertEqual(combo_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(combo_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.CRITICAL)
         self.assertEqual(combo_audit.changes.get('new_severity'), MaintenanceTicket.Severity.MEDIUM)
+
+        # 16c. Resolved-ticket severity-only service update with omitted resolution_remarks preserves remarks & timestamps
+        update_maintenance_ticket_status(
+            ticket=ticket_a,
+            actor=self.incharge_a,
+            status=MaintenanceTicket.MaintenanceStatus.RESOLVED,
+            severity=MaintenanceTicket.Severity.HIGH,
+        )
+        ticket_a.refresh_from_db()
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(ticket_a.resolution_remarks, 'Replaced capacitor.')
+        self.assertEqual(ticket_a.status_updated_at, orig_status_ts)
+        self.assertEqual(ticket_a.resolved_at, orig_resolved_ts)
+        res_sev_audit = _latest_ticket_update_audit(ticket_a)
+        self.assertIsNotNone(res_sev_audit)
+        self.assertEqual(res_sev_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.MEDIUM)
+        self.assertEqual(res_sev_audit.changes.get('new_severity'), MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(res_sev_audit.changes.get('previous_status'), MaintenanceTicket.MaintenanceStatus.RESOLVED)
+        self.assertEqual(res_sev_audit.changes.get('new_status'), MaintenanceTicket.MaintenanceStatus.RESOLVED)
+        self.assertFalse(res_sev_audit.changes.get('remarks_changed'))
+        self.assertNotIn('resolution_remarks', res_sev_audit.changes)
+
+        # 16d. Explicit '' resolution_remarks clearing on a terminal ticket is still rejected
+        for explicit_blank in ('', '   \t\n  '):
+            with self.assertRaises(ValidationError) as ctx:
+                update_maintenance_ticket_status(
+                    ticket=ticket_a,
+                    actor=self.incharge_a,
+                    status=MaintenanceTicket.MaintenanceStatus.RESOLVED,
+                    resolution_remarks=explicit_blank,
+                    severity=MaintenanceTicket.Severity.LOW,
+                )
+            self.assertIn('resolution_remarks', ctx.exception.message_dict)
+        ticket_a.refresh_from_db()
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(ticket_a.resolution_remarks, 'Replaced capacitor.')
+        self.assertEqual(ticket_a.status_updated_at, orig_status_ts)
+        self.assertEqual(ticket_a.resolved_at, orig_resolved_ts)
+
+        # 16e. Resolved-ticket HTTP severity-only update preserves remarks and exact timestamps
+        res_http = self.client.post(
+            detail_a,
+            {
+                'status': MaintenanceTicket.MaintenanceStatus.RESOLVED,
+                'severity': MaintenanceTicket.Severity.CRITICAL,
+                'resolution_remarks': 'Replaced capacitor.',
+            },
+            follow=True,
+        )
+        self.assertEqual(res_http.status_code, 200)
+        ticket_a.refresh_from_db()
+        self.assertEqual(ticket_a.severity, MaintenanceTicket.Severity.CRITICAL)
+        self.assertEqual(ticket_a.resolution_remarks, 'Replaced capacitor.')
+        self.assertEqual(ticket_a.status_updated_at, orig_status_ts)
+        self.assertEqual(ticket_a.resolved_at, orig_resolved_ts)
+        res_http_audit = _latest_ticket_update_audit(ticket_a)
+        self.assertIsNotNone(res_http_audit)
+        self.assertEqual(res_http_audit.actor_id, self.incharge_a.pk)
+        self.assertEqual(res_http_audit.changes.get('previous_severity'), MaintenanceTicket.Severity.HIGH)
+        self.assertEqual(res_http_audit.changes.get('new_severity'), MaintenanceTicket.Severity.CRITICAL)
+        self.assertFalse(res_http_audit.changes.get('remarks_changed'))

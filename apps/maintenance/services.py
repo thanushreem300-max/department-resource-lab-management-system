@@ -225,7 +225,7 @@ def update_maintenance_ticket_status(
     ticket: MaintenanceTicket,
     actor,
     status: str,
-    resolution_remarks: str = '',
+    resolution_remarks: str | None = None,
     severity: str | None = None,
     request=None,
 ) -> MaintenanceTicket:
@@ -235,6 +235,8 @@ def update_maintenance_ticket_status(
 
     - Locks the ticket row with select_for_update(of=('self',)).
     - Enforces ALLOWED_TICKET_TRANSITIONS (terminal statuses allow remarks/severity-only updates).
+    - Passing resolution_remarks=None preserves existing remarks; explicit ''/whitespace clears
+      (still rejected when prohibited on terminal statuses or transitions into terminal statuses).
     - Remarks-only and severity-only updates do not alter status_updated_at or resolved_at.
     - Identical no-op updates perform no database write and create no audit entry.
     """
@@ -247,8 +249,6 @@ def update_maintenance_ticket_status(
     if severity is not None and severity not in _SEVERITY.values:
         raise ValidationError({'severity': "Select a valid severity level."})
 
-    clean_remarks = (resolution_remarks or '').strip()
-
     with transaction.atomic():
         locked = (
             MaintenanceTicket.objects.select_for_update(of=('self',))
@@ -260,6 +260,7 @@ def update_maintenance_ticket_status(
         previous_status = locked.status
         previous_remarks = (locked.resolution_remarks or '').strip()
         previous_severity = locked.severity
+        clean_remarks = previous_remarks if resolution_remarks is None else resolution_remarks.strip()
         allowed_next = get_allowed_next_statuses(previous_status)
         if status not in allowed_next:
             raise ValidationError({
