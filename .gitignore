@@ -159,6 +159,12 @@ ENV/
 env.bak/
 venv.bak/
 
+# Local student import data & generated credentials (keep PII/secrets out of Git)
+student_import*.csv
+students*.csv
+*credentials*.csv
+drlms_credentials/
+
 # Spyder project settings
 .spyderproject
 .spyproject

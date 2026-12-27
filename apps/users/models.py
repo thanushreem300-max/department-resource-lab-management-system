@@ -1,7 +1,17 @@
 import uuid
 from django.contrib.auth.models import AbstractUser, UserManager
+from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models
+
+from apps.users.validators import (
+    normalize_email,
+    normalize_usn,
+    validate_no_control_chars,
+    validate_student_email,
+    validate_student_username,
+    validate_usn_format,
+)
 
 
 class DRLMSUserManager(UserManager):
@@ -90,7 +100,62 @@ class User(AbstractUser):
         display = full_name if full_name else self.username
         return f"{display} ({self.get_role_display()})"
 
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.university_id:
+            try:
+                self.university_id = validate_usn_format(self.university_id)
+            except ValidationError as exc:
+                errors['university_id'] = exc.messages
+        if self.email:
+            try:
+                self.email = validate_student_email(self.email)
+            except ValidationError as exc:
+                errors['email'] = exc.messages
+        if self.username:
+            try:
+                self.username = validate_student_username(self.username)
+            except ValidationError as exc:
+                errors['username'] = exc.messages
+
+        for field_name in ('first_name', 'last_name', 'phone_number'):
+            val = getattr(self, field_name, None)
+            if val:
+                try:
+                    validate_no_control_chars(val, field_name)
+                except ValidationError as exc:
+                    errors[field_name] = exc.messages
+
+        qs = User.objects.all()
+        if not self._state.adding and self.pk is not None:
+            qs = qs.exclude(pk=self.pk)
+
+        if self.university_id and 'university_id' not in errors:
+            if qs.filter(university_id__iexact=self.university_id).exists():
+                errors['university_id'] = f'A user with College USN {self.university_id} already exists.'
+        if self.email and 'email' not in errors:
+            if qs.filter(email__iexact=self.email).exists():
+                errors['email'] = f'A user with email {self.email} already exists.'
+        if self.username and 'username' not in errors:
+            if qs.filter(username__iexact=self.username).exists():
+                errors['username'] = f'A user with username {self.username} already exists.'
+
+        if errors:
+            raise ValidationError(errors)
+
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is None or 'university_id' in update_fields:
+            if self.university_id:
+                self.university_id = normalize_usn(self.university_id)
+        if update_fields is None or 'email' in update_fields:
+            if self.email:
+                self.email = normalize_email(self.email)
+        if update_fields is None or 'username' in update_fields:
+            if self.username:
+                self.username = str(self.username).strip()
+
         # Auto-grant staff status and ADMIN role for superusers
         if self.is_superuser:
             self.is_staff = True
