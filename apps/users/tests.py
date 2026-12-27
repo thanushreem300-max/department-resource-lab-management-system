@@ -1,9 +1,16 @@
-from django.test import TestCase
+from django.contrib.auth.models import AnonymousUser
+from django.core.exceptions import PermissionDenied
+from django.test import RequestFactory, TestCase
 from django.urls import reverse
 
 from apps.core.models import AuditLog
 from apps.departments.models import Department, Laboratory
+from apps.departments.views import ManagedLabUpdateView
+from apps.inventory.models import Resource, ResourceCategory
+from apps.inventory.views import ResourceManageView
 from apps.users.models import User
+from apps.users.permissions import user_can_manage_laboratory, user_has_role
+from apps.users.views import UserDirectoryView
 
 
 class AuthenticationAndPasswordPolicyTests(TestCase):
@@ -419,3 +426,130 @@ class RoleBasedAccessControlTests(TestCase):
                 status_code=302,
                 target_status_code=200,
             )
+
+    def test_permission_helpers_reject_inactive_users_and_none_laboratory(self):
+        superuser = User.objects.create_superuser(
+            username='rb_super',
+            email='rb_super@college.edu',
+            university_id='SUP-ECE-01',
+            password='Password123!',
+        )
+        category, _ = ResourceCategory.objects.get_or_create(
+            slug='computer-equipment',
+            defaults={'name': 'Computer Equipment', 'is_consumable': False},
+        )
+        resource_a = Resource.objects.create(
+            name='ECE Test PC',
+            asset_tag='BIT-ECE-101-01',
+            category=category,
+            laboratory=self.lab_a,
+            quantity=1,
+            available_quantity=1,
+            storage_location='Room 101',
+        )
+
+        # Active users retain expected role and lab-management access
+        self.assertTrue(user_has_role(self.student, (User.Role.STUDENT,)))
+        self.assertTrue(user_has_role(self.faculty, (User.Role.FACULTY,)))
+        self.assertTrue(user_has_role(self.incharge_a, (User.Role.LAB_INCHARGE,)))
+        self.assertTrue(user_has_role(self.admin, (User.Role.ADMIN,)))
+        self.assertTrue(user_has_role(superuser, (User.Role.STUDENT,)))
+
+        self.assertTrue(user_can_manage_laboratory(self.incharge_a, self.lab_a))
+        self.assertFalse(user_can_manage_laboratory(self.incharge_a, self.lab_b))
+        self.assertTrue(user_can_manage_laboratory(self.admin, self.lab_a))
+        self.assertTrue(user_can_manage_laboratory(superuser, self.lab_b))
+        self.assertFalse(user_can_manage_laboratory(self.student, self.lab_a))
+        self.assertFalse(user_can_manage_laboratory(self.faculty, self.lab_a))
+
+        # None / anonymous user and None laboratory fail closed without errors
+        for invalid_user in (None, AnonymousUser()):
+            self.assertFalse(user_has_role(invalid_user, (User.Role.ADMIN, User.Role.STUDENT)))
+            self.assertFalse(user_can_manage_laboratory(invalid_user, self.lab_a))
+
+        unassigned_lab = Laboratory.objects.create(
+            department=self.department,
+            name='Unassigned Lab',
+            code='ECE-LAB-199',
+            building='Block C',
+            room_number='199',
+            in_charge=None,
+        )
+        unsaved_incharge = User(
+            id=None,
+            username='unsaved_incharge',
+            email='unsaved_incharge@college.edu',
+            university_id='STF-UNSAVED-01',
+            role=User.Role.LAB_INCHARGE,
+            is_active=True,
+        )
+        self.assertIsNone(unsaved_incharge.id)
+        self.assertIsNone(unassigned_lab.in_charge_id)
+        self.assertFalse(user_can_manage_laboratory(unsaved_incharge, unassigned_lab))
+        self.assertFalse(user_can_manage_laboratory(unsaved_incharge, self.lab_a))
+        self.assertFalse(user_can_manage_laboratory(self.incharge_a, unassigned_lab))
+        self.assertTrue(user_can_manage_laboratory(self.admin, unassigned_lab))
+        self.assertTrue(user_can_manage_laboratory(superuser, unassigned_lab))
+
+        for actor in (self.incharge_a, self.admin, superuser, self.student, self.faculty):
+            self.assertFalse(user_can_manage_laboratory(actor, None))
+
+        # Inactive users are rejected by both helpers even if superuser/ADMIN/assigned LAB_INCHARGE
+        for account, allowed_role in (
+            (self.student, User.Role.STUDENT),
+            (self.faculty, User.Role.FACULTY),
+            (self.incharge_a, User.Role.LAB_INCHARGE),
+            (self.admin, User.Role.ADMIN),
+            (superuser, User.Role.ADMIN),
+        ):
+            account.is_active = False
+            account.save(update_fields=['is_active'])
+            self.assertFalse(user_has_role(account, (allowed_role,)))
+            self.assertFalse(user_can_manage_laboratory(account, self.lab_a))
+
+        # Deactivated session users lose auth on middleware reload (302 to login);
+        # direct/in-memory inactive user objects are blocked with PermissionDenied (403).
+        rf = RequestFactory()
+        for account, url, view_cls, view_kwargs in (
+            (
+                self.incharge_a,
+                reverse('departments:manage_lab', args=[self.lab_a.pk]),
+                ManagedLabUpdateView,
+                {'pk': self.lab_a.pk},
+            ),
+            (
+                self.incharge_a,
+                reverse('inventory:resource_manage', args=[resource_a.pk]),
+                ResourceManageView,
+                {'pk': resource_a.pk},
+            ),
+            (
+                self.admin,
+                reverse('users:user_list'),
+                UserDirectoryView,
+                {},
+            ),
+        ):
+            account.is_active = True
+            account.save(update_fields=['is_active'])
+            self.client.force_login(account)
+            self.assertEqual(self.client.get(url).status_code, 200)
+
+            account.is_active = False
+            account.save(update_fields=['is_active'])
+            deactivated_resp = self.client.get(url)
+            self.assertEqual(deactivated_resp.status_code, 302)
+            self.assertIn(reverse('users:login'), deactivated_resp.url)
+            self.client.logout()
+
+            req = rf.get(url)
+            req.user = account
+            with self.assertRaises(PermissionDenied):
+                view_cls.as_view()(req, **view_kwargs)
+
+        # RoleRequiredMixin handles request.user=None safely by redirecting to login
+        none_user_req = rf.get(reverse('users:user_list'))
+        none_user_req.user = None
+        none_resp = UserDirectoryView.as_view()(none_user_req)
+        self.assertEqual(none_resp.status_code, 302)
+        self.assertIn(reverse('users:login'), none_resp.url)

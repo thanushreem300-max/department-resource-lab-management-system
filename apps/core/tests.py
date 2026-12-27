@@ -1,8 +1,18 @@
+import os
+import subprocess
+import sys
+import tempfile
+import warnings
+from pathlib import Path
+
+from django.core.exceptions import ImproperlyConfigured
 from django.db import connection
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
+from drlms_project import settings as project_settings
+from apps.core.context_processors import institutional_context
 from apps.departments.models import Department, Laboratory
 from apps.inventory.models import Resource, ResourceCategory
 from apps.maintenance.models import MaintenanceTicket
@@ -468,3 +478,387 @@ class FacultyDepartmentScopingTests(TestCase):
                 resp = self.client.get(url)
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(len(ctx), baseline_queries[url], msg=f'Query count grew for {url}')
+
+
+class InstitutionalContextAndSettingsTests(TestCase):
+    def test_institutional_context_omits_unused_labs_query_and_preserves_branding(self):
+        aiml = Department.objects.create(
+            name='Artificial Intelligence & Machine Learning',
+            code='AIML',
+        )
+        req = RequestFactory().get('/')
+
+        with CaptureQueriesContext(connection) as q_baseline:
+            ctx = institutional_context(req)
+        self.assertEqual(len(q_baseline), 1)
+        self.assertEqual(ctx['institution_name'], 'Bangalore Institute of Technology')
+        self.assertEqual(ctx['institution_short'], 'BIT')
+        self.assertEqual(ctx['portal_department'], aiml)
+        self.assertNotIn('portal_department_labs', ctx)
+
+        # Adding active/inactive laboratories must not trigger extra queries in context processor
+        Laboratory.objects.create(
+            department=aiml,
+            name='Lab One',
+            code='AIML-CTX-1',
+            building='Main',
+            room_number='701',
+            is_active=True,
+        )
+        Laboratory.objects.create(
+            department=aiml,
+            name='Lab Two',
+            code='AIML-CTX-2',
+            building='Main',
+            room_number='702',
+            is_active=False,
+        )
+        with CaptureQueriesContext(connection) as q_with_labs:
+            ctx_after = institutional_context(req)
+        self.assertEqual(len(q_with_labs), 1)
+        self.assertEqual(ctx_after['portal_department'], aiml)
+
+        # Falls back cleanly when AIML does not exist without querying Laboratory
+        aiml.delete()
+        Department.objects.create(name='Computer Science', code='CSE')
+        with CaptureQueriesContext(connection) as q_fallback:
+            ctx_fallback = institutional_context(req)
+        self.assertEqual(len(q_fallback), 2)
+        self.assertEqual(ctx_fallback['portal_department'].code, 'CSE')
+        self.assertNotIn('portal_department_labs', ctx_fallback)
+
+    def test_production_settings_validation_and_env_controls(self):
+        # DEBUG safely defaults to False when unset
+        self.assertFalse(project_settings.resolve_debug({}))
+        self.assertTrue(project_settings.resolve_debug({'DEBUG': 'True'}))
+        self.assertFalse(project_settings.resolve_debug({'DEBUG': 'False'}))
+        with self.assertRaises(ImproperlyConfigured):
+            project_settings.resolve_debug({'DEBUG': 'maybe'})
+
+        # Missing, blank, short (< 50), low-diversity, or placeholder SECRET_KEY fails closed when DEBUG=False
+        for bad_secret in (
+            None,
+            '',
+            '   ',
+            'short-secret',
+            'A1b!c2D@e3F#g4H$i5J%k6L^m7N&o8P*q9R0s1T',
+            'x' * 50,
+            'abab' * 13,
+            'insecure-development-secret-key-change-in-production',
+            'dev-insecure-secret-key-with-extra-entropy-123456789012',
+            'ChAnGe-Me-to-a-secure-random-secret-key-in-production-1234',
+            'replace-with-random-key-1234567890abcdefghijklmnopqrstuvwxyz',
+            'django-insecure-temporary-value-1234567890123456789012345678',
+        ):
+            env = {} if bad_secret is None else {'SECRET_KEY': bad_secret}
+            with self.assertRaises(ImproperlyConfigured):
+                project_settings.resolve_secret_key(env, debug=False, running_tests=False)
+
+        strong_secret = '9kP!mZ2#qL7@vR4$wX8^nB3&cF6*hJ1%tY5+dG0~pS9_uK4=mN'
+        self.assertGreaterEqual(len(strong_secret), 50)
+        self.assertGreaterEqual(len(set(strong_secret)), 5)
+        self.assertEqual(
+            project_settings.resolve_secret_key(
+                {'SECRET_KEY': strong_secret},
+                debug=False,
+                running_tests=False,
+            ),
+            strong_secret,
+        )
+
+        # Missing or unsafe wildcard ALLOWED_HOSTS fails closed when DEBUG=False
+        for bad_hosts in (
+            {},
+            {'ALLOWED_HOSTS': ''},
+            {'ALLOWED_HOSTS': '*'},
+            {'ALLOWED_HOSTS': '*.bit.edu.in'},
+            {'ALLOWED_HOSTS': '.'},
+            {'ALLOWED_HOSTS': 'drlms.edu,*'},
+        ):
+            with self.assertRaises(ImproperlyConfigured):
+                project_settings.resolve_allowed_hosts(bad_hosts, debug=False, running_tests=False)
+
+        # Unsafe wildcard ALLOWED_HOSTS is also rejected during test execution
+        for bad_test_hosts in ('*', '*.bit.edu.in', '.', 'localhost,*'):
+            with self.assertRaises(ImproperlyConfigured):
+                project_settings.resolve_allowed_hosts(
+                    {'ALLOWED_HOSTS': bad_test_hosts},
+                    debug=False,
+                    running_tests=True,
+                )
+
+        self.assertEqual(
+            project_settings.resolve_allowed_hosts(
+                {'ALLOWED_HOSTS': 'drlms.bit.edu.in, .lab.bit.edu.in, 10.10.1.5'},
+                debug=False,
+                running_tests=False,
+            ),
+            ['drlms.bit.edu.in', '.lab.bit.edu.in', '10.10.1.5'],
+        )
+
+        # Django test runner keeps testserver/localhost available even under production ALLOWED_HOSTS
+        test_hosts = project_settings.resolve_allowed_hosts(
+            {'ALLOWED_HOSTS': 'drlms.bit.edu.in'},
+            debug=False,
+            running_tests=True,
+        )
+        self.assertIn('drlms.bit.edu.in', test_hosts)
+        self.assertIn('testserver', test_hosts)
+
+        # CSRF trusted origins parsing and scheme validation
+        self.assertEqual(
+            project_settings.resolve_csrf_trusted_origins(
+                {'CSRF_TRUSTED_ORIGINS': 'https://drlms.bit.edu.in, https://*.bit.edu.in:8443'}
+            ),
+            ['https://drlms.bit.edu.in', 'https://*.bit.edu.in:8443'],
+        )
+        for bad_origin in (
+            'drlms.bit.edu.in',
+            'ftp://drlms.bit.edu.in',
+            'https://',
+            'https://drlms.bit.edu.in/',
+            'https://drlms.bit.edu.in/app',
+            'https://drlms.bit.edu.in?q=1',
+        ):
+            with self.assertRaises(ImproperlyConfigured):
+                project_settings.resolve_csrf_trusted_origins({'CSRF_TRUSTED_ORIGINS': bad_origin})
+
+        # HTTPS, conservative HSTS subdomain default, proxy headers, and validation
+        prod_sec = project_settings.resolve_security_settings({}, debug=False, running_tests=False)
+        self.assertTrue(prod_sec['SECURE_SSL_REDIRECT'])
+        self.assertTrue(prod_sec['SESSION_COOKIE_SECURE'])
+        self.assertTrue(prod_sec['CSRF_COOKIE_SECURE'])
+        self.assertEqual(prod_sec['SECURE_HSTS_SECONDS'], 31536000)
+        self.assertFalse(prod_sec['SECURE_HSTS_INCLUDE_SUBDOMAINS'])
+        self.assertFalse(prod_sec['SECURE_HSTS_PRELOAD'])
+        self.assertIsNone(prod_sec['SECURE_PROXY_SSL_HEADER'])
+
+        proxy_sec = project_settings.resolve_security_settings(
+            {
+                'USE_X_FORWARDED_PROTO': 'True',
+                'USE_X_FORWARDED_HOST': 'True',
+                'SECURE_HSTS_INCLUDE_SUBDOMAINS': 'True',
+                'SECURE_HSTS_PRELOAD': 'True',
+                'SECURE_SSL_REDIRECT': 'False',
+            },
+            debug=False,
+            running_tests=False,
+        )
+        self.assertEqual(proxy_sec['SECURE_PROXY_SSL_HEADER'], ('HTTP_X_FORWARDED_PROTO', 'https'))
+        self.assertTrue(proxy_sec['USE_X_FORWARDED_HOST'])
+        self.assertTrue(proxy_sec['SECURE_HSTS_INCLUDE_SUBDOMAINS'])
+        self.assertTrue(proxy_sec['SECURE_HSTS_PRELOAD'])
+        self.assertFalse(proxy_sec['SECURE_SSL_REDIRECT'])
+
+        for bad_hsts in ('-1', '-3600', 'not-an-int'):
+            with self.assertRaises(ImproperlyConfigured):
+                project_settings.resolve_security_settings(
+                    {'SECURE_HSTS_SECONDS': bad_hsts},
+                    debug=False,
+                    running_tests=False,
+                )
+            with self.assertRaises(ImproperlyConfigured):
+                project_settings.resolve_security_settings(
+                    {'SECURE_HSTS_SECONDS': bad_hsts},
+                    debug=False,
+                    running_tests=True,
+                )
+
+        # Test runner keeps HTTP client calls working even when production HTTPS flags are set in env
+        test_sec = project_settings.resolve_security_settings(
+            {
+                'SECURE_SSL_REDIRECT': 'True',
+                'SESSION_COOKIE_SECURE': 'True',
+                'CSRF_COOKIE_SECURE': 'True',
+                'SECURE_HSTS_SECONDS': '31536000',
+                'SECURE_HSTS_INCLUDE_SUBDOMAINS': 'True',
+            },
+            debug=False,
+            running_tests=True,
+        )
+        self.assertFalse(test_sec['SECURE_SSL_REDIRECT'])
+        self.assertFalse(test_sec['SESSION_COOKIE_SECURE'])
+        self.assertFalse(test_sec['CSRF_COOKIE_SECURE'])
+        self.assertEqual(test_sec['SECURE_HSTS_SECONDS'], 0)
+        self.assertFalse(test_sec['SECURE_HSTS_INCLUDE_SUBDOMAINS'])
+
+        # Path overrides align with shared deployment directories without changing defaults
+        self.assertEqual(
+            project_settings.resolve_path_setting('STATIC_ROOT', project_settings.BASE_DIR / 'staticfiles', {}),
+            project_settings.BASE_DIR / 'staticfiles',
+        )
+        self.assertEqual(
+            project_settings.resolve_path_setting(
+                'MEDIA_ROOT',
+                project_settings.BASE_DIR / 'media',
+                {'MEDIA_ROOT': '/opt/drlms/shared/media'},
+            ),
+            Path('/opt/drlms/shared/media'),
+        )
+
+        # Logging validation, auto-created writable parent directory, and fallback on unusable LOG_FILE
+        console_log = project_settings.resolve_logging_config({})
+        self.assertIn('console', console_log['handlers'])
+        self.assertNotIn('file', console_log['handlers'])
+
+        with self.assertRaises(ImproperlyConfigured):
+            project_settings.resolve_logging_config({'DJANGO_LOG_LEVEL': 'VERBOSE'})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_parent_log = Path(tmpdir) / 'nested_logs' / 'drlms.log'
+            file_log = project_settings.resolve_logging_config(
+                {'LOG_FILE': str(missing_parent_log), 'DJANGO_LOG_LEVEL': 'warning'}
+            )
+            self.assertTrue(missing_parent_log.parent.is_dir())
+            self.assertIn('file', file_log['handlers'])
+            self.assertEqual(file_log['handlers']['file']['filename'], str(missing_parent_log))
+            self.assertEqual(file_log['loggers']['apps']['level'], 'WARNING')
+
+            blocker = Path(tmpdir) / 'blocker_file'
+            blocker.write_text('not a directory', encoding='utf-8')
+            unusable_log = blocker / 'sub' / 'drlms.log'
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always')
+                fallback_log = project_settings.resolve_logging_config({'LOG_FILE': str(unusable_log)})
+            self.assertNotIn('file', fallback_log['handlers'])
+            self.assertEqual(fallback_log['handlers'].keys(), {'console'})
+            self.assertTrue(any('LOG_FILE' in str(item.message) for item in caught))
+
+    def test_test_mode_detection_dotenv_isolation_and_prod_subprocess_startup(self):
+        # Legitimate Django test commands including leading management options
+        for argv in (
+            ['manage.py', 'test'],
+            ['/opt/drlms/current/manage.py', '--settings=drlms_project.settings', 'test'],
+            ['manage.py', '--settings', 'drlms_project.settings', '-v', '2', 'test', 'apps.core'],
+            ['/opt/drlms/venv/lib/python3.12/site-packages/django/__main__.py', 'test'],
+        ):
+            self.assertTrue(project_settings.is_running_django_tests(argv), msg=f'Expected True for {argv}')
+
+        # Non-Django entrypoints or non-test management commands must NOT activate test mode
+        for argv in (
+            [],
+            ['manage.py'],
+            ['manage.py', 'check', '--deploy'],
+            ['manage.py', 'runserver', 'test'],
+            ['/opt/drlms/venv/bin/gunicorn', 'test'],
+            ['gunicorn', 'drlms_project.wsgi:application', 'test'],
+            ['scripts/worker.py', 'test'],
+            ['-c', 'test'],
+        ):
+            self.assertFalse(project_settings.is_running_django_tests(argv), msg=f'Expected False for {argv}')
+
+        # Stray BASE_DIR / .env must not load under production env or non-Django server entrypoints
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            (base / '.env').write_text('DEBUG=True\n', encoding='utf-8')
+
+            self.assertIsNone(
+                project_settings.load_project_env(
+                    base,
+                    env={},
+                    argv=['/opt/drlms/venv/bin/gunicorn', 'drlms_project.wsgi:application'],
+                )
+            )
+            self.assertIsNone(
+                project_settings.load_project_env(
+                    base,
+                    env={'DJANGO_ENV': 'production'},
+                    argv=['manage.py', 'check'],
+                )
+            )
+            with self.assertRaises(ImproperlyConfigured):
+                project_settings.load_project_env(
+                    base,
+                    env={'ENV_FILE': str(base / 'missing.env')},
+                    argv=['manage.py', 'check'],
+                )
+
+            probe_env = {}
+            old_debug = os.environ.get('DEBUG')
+            try:
+                os.environ.pop('DEBUG', None)
+                loaded = project_settings.load_project_env(base, env=probe_env, argv=['manage.py', 'runserver'])
+                self.assertEqual(loaded, base / '.env')
+            finally:
+                if old_debug is None:
+                    os.environ.pop('DEBUG', None)
+                else:
+                    os.environ['DEBUG'] = old_debug
+
+        # Real subprocess startup checks verify fail-closed import without relying on RUNNING_TESTS
+        strong_secret = '9kP!mZ2#qL7@vR4$wX8^nB3&cF6*hJ1%tY5+dG0~pS9_uK4=mN'
+        base_sub_env = {
+            'PATH': os.environ.get('PATH', ''),
+            'PYTHONPATH': str(project_settings.BASE_DIR),
+        }
+
+        def _import_settings(extra_env, extra_argv=()):
+            env = {**base_sub_env, **extra_env}
+            return subprocess.run(
+                [
+                    sys.executable,
+                    '-c',
+                    (
+                        'import drlms_project.settings as s; '
+                        'print(s.DEBUG, s.SESSION_COOKIE_SECURE, s.SECURE_HSTS_INCLUDE_SUBDOMAINS)'
+                    ),
+                    *extra_argv,
+                ],
+                cwd=str(project_settings.BASE_DIR),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Even inside BASE_DIR (where dev .env may exist), importing without manage.py ignores .env & fails closed
+        no_env_res = _import_settings({'DJANGO_ENV': 'production'})
+        self.assertNotEqual(no_env_res.returncode, 0)
+        self.assertIn('ImproperlyConfigured', no_env_res.stderr)
+
+        non_cli_res = _import_settings({})
+        self.assertNotEqual(non_cli_res.returncode, 0)
+        self.assertIn('ImproperlyConfigured', non_cli_res.stderr)
+
+        # Arbitrary argv[1]='test' under -c cannot bypass production SECRET_KEY checks
+        bypass_attempt = _import_settings({'DEBUG': 'False'}, extra_argv=('test',))
+        self.assertNotEqual(bypass_attempt.returncode, 0)
+        self.assertIn('ImproperlyConfigured', bypass_attempt.stderr)
+
+        bad_prod_cases = [
+            {'DEBUG': 'False', 'SECRET_KEY': 'too-short', 'ALLOWED_HOSTS': 'drlms.bit.edu.in'},
+            {'DEBUG': 'False', 'SECRET_KEY': 'x' * 50, 'ALLOWED_HOSTS': 'drlms.bit.edu.in'},
+            {'DEBUG': 'False', 'SECRET_KEY': strong_secret, 'ALLOWED_HOSTS': '*'},
+            {
+                'DEBUG': 'False',
+                'SECRET_KEY': strong_secret,
+                'ALLOWED_HOSTS': 'drlms.bit.edu.in',
+                'CSRF_TRUSTED_ORIGINS': 'drlms.bit.edu.in',
+            },
+            {
+                'DEBUG': 'False',
+                'SECRET_KEY': strong_secret,
+                'ALLOWED_HOSTS': 'drlms.bit.edu.in',
+                'SECURE_HSTS_SECONDS': '-5',
+            },
+            {
+                'DEBUG': 'False',
+                'SECRET_KEY': strong_secret,
+                'ALLOWED_HOSTS': 'drlms.bit.edu.in',
+                'DJANGO_LOG_LEVEL': 'TRACE',
+            },
+        ]
+        for env_case in bad_prod_cases:
+            res = _import_settings(env_case)
+            self.assertNotEqual(res.returncode, 0, msg=f'Expected failure for {env_case}')
+            self.assertIn('ImproperlyConfigured', res.stderr)
+
+        valid_prod = _import_settings({
+            'DJANGO_ENV': 'production',
+            'DEBUG': 'False',
+            'SECRET_KEY': strong_secret,
+            'ALLOWED_HOSTS': 'drlms.bit.edu.in',
+            'CSRF_TRUSTED_ORIGINS': 'https://drlms.bit.edu.in',
+        })
+        self.assertEqual(valid_prod.returncode, 0, msg=valid_prod.stderr)
+        self.assertEqual(valid_prod.stdout.strip(), 'False True False')
