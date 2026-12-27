@@ -204,8 +204,11 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
         for field_name in _READONLY_METADATA_FIELDS:
             if field_name not in readonly:
                 readonly.append(field_name)
-        if obj is not None and is_terminal_ticket_status(obj.status) and 'status' not in readonly:
-            readonly.append('status')
+        if obj is not None:
+            if 'ticket_number' not in readonly:
+                readonly.append('ticket_number')
+            if is_terminal_ticket_status(obj.status) and 'status' not in readonly:
+                readonly.append('status')
         return readonly
 
     def save_model(self, request, obj, form, change):
@@ -235,42 +238,52 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
                 )
             return
 
-        original = MaintenanceTicket.objects.filter(pk=obj.pk).first()
-        if original is None:
-            with transaction.atomic():
-                super().save_model(request, obj, form, change)
-            return
-
-        status_changed = obj.status != original.status
-        remarks_changed = (obj.resolution_remarks or '').strip() != (original.resolution_remarks or '').strip()
-        changed_fields = list(form.changed_data or ())
-        if 'resolution_remarks' in changed_fields and not remarks_changed:
-            changed_fields.remove('resolution_remarks')
-        if not changed_fields and not status_changed and not remarks_changed:
-            return
-
-        obj.updated_by = request.user
-        if status_changed:
-            obj.status_updated_at = now
-            if obj.status == _STATUS.RESOLVED:
-                obj.resolved_at = now
-
         with transaction.atomic():
+            original = (
+                MaintenanceTicket.objects.select_for_update(of=('self',))
+                .filter(pk=obj.pk)
+                .first()
+            )
+            if original is None:
+                super().save_model(request, obj, form, change)
+                return
+
+            status_changed = obj.status != original.status
+            remarks_changed = (obj.resolution_remarks or '').strip() != (original.resolution_remarks or '').strip()
+            severity_changed = obj.severity != original.severity
+            changed_fields = list(form.changed_data or ())
+            if 'resolution_remarks' in changed_fields and not remarks_changed:
+                changed_fields.remove('resolution_remarks')
+            if 'severity' in changed_fields and not severity_changed:
+                changed_fields.remove('severity')
+            if not changed_fields and not status_changed and not remarks_changed and not severity_changed:
+                return
+
+            obj.updated_by = request.user
+            if status_changed:
+                obj.status_updated_at = now
+                if obj.status == _STATUS.RESOLVED:
+                    obj.resolved_at = now
+
             super().save_model(request, obj, form, change)
+            changes = {
+                'event': 'maintenance_ticket_admin_updated',
+                'source': 'django_admin',
+                'ticket_number': obj.ticket_number,
+                'previous_status': original.status,
+                'new_status': obj.status,
+                'changed_fields': sorted(changed_fields),
+                'remarks_changed': remarks_changed,
+            }
+            if severity_changed:
+                changes['previous_severity'] = original.severity
+                changes['new_severity'] = obj.severity
             log_audit_event(
                 actor=request.user,
                 action=AuditLog.AuditAction.UPDATE,
                 target=obj,
                 request=request,
-                changes={
-                    'event': 'maintenance_ticket_admin_updated',
-                    'source': 'django_admin',
-                    'ticket_number': obj.ticket_number,
-                    'previous_status': original.status,
-                    'new_status': obj.status,
-                    'changed_fields': sorted(changed_fields),
-                    'remarks_changed': remarks_changed,
-                },
+                changes=changes,
             )
 
     def save_formset(self, request, form, formset, change):

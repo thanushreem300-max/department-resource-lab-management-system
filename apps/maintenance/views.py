@@ -1,25 +1,37 @@
+from decimal import Decimal
 import uuid
 
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db.models import Q
-from django.shortcuts import redirect
+from django.db.models import Prefetch, Q
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse_lazy
+from django.utils import timezone
+from django.views import View
 from django.views.generic import DetailView, FormView, ListView
 
+from apps.core.models import AuditLog
 from apps.departments.models import Laboratory
 from apps.inventory.models import Resource
-from apps.maintenance.forms import ComplaintStatusUpdateForm, StudentProblemReportForm
-from apps.maintenance.models import MaintenanceTicket
+from apps.maintenance.forms import (
+    ComplaintStatusUpdateForm,
+    RepairHistoryCreateForm,
+    StudentProblemReportForm,
+)
+from apps.maintenance.models import MaintenanceTicket, RepairHistory
 from apps.maintenance.services import (
     TERMINAL_TICKET_STATUSES,
     create_maintenance_ticket,
     get_ticket_laboratory,
     is_terminal_ticket_status,
+    record_repair_history,
     update_maintenance_ticket_status,
 )
 from apps.users.models import User
 from apps.users.permissions import RoleRequiredMixin, user_can_manage_laboratory
+
+_AUDIT_PANEL_LIMIT = 20
+_LIST_PAGE_SIZE = 20
 
 
 def _parse_uuid(raw_value):
@@ -42,6 +54,209 @@ def _attach_validation_error(form, exc):
                 form.add_error(target_field, err)
         return
     form.add_error(None, exc)
+
+
+def _safe_actor_display(actor) -> str:
+    """Return a privacy-safe display name without email or university ID."""
+    if actor is None:
+        return 'System'
+    full_name = actor.get_full_name()
+    return full_name if full_name else actor.username
+
+
+def _status_label(value: str | None) -> str:
+    if not value:
+        return '—'
+    try:
+        return MaintenanceTicket.MaintenanceStatus(value).label
+    except ValueError:
+        return str(value)
+
+
+def _severity_label(value: str | None) -> str:
+    if not value:
+        return '—'
+    try:
+        return MaintenanceTicket.Severity(value).label
+    except ValueError:
+        return str(value)
+
+
+def _format_audit_summary(entry: AuditLog) -> str:
+    """Format an AuditLog entry as a human-readable summary without raw JSON or PII."""
+    changes = entry.changes if isinstance(entry.changes, dict) else {}
+    event = changes.get('event') or ''
+    if event == 'maintenance_ticket_created':
+        return (
+            f"Complaint reported ({_status_label(changes.get('status'))}"
+            f"{', ' + str(changes['laboratory']) if changes.get('laboratory') else ''})"
+        )
+    if event == 'maintenance_ticket_admin_created':
+        return f"Ticket created via Django Admin ({_status_label(changes.get('status'))})"
+    if event in ('maintenance_ticket_updated', 'maintenance_ticket_admin_updated'):
+        parts = []
+        prev_status = changes.get('previous_status')
+        new_status = changes.get('new_status')
+        if prev_status and new_status and prev_status != new_status:
+            parts.append(f"Status: {_status_label(prev_status)} → {_status_label(new_status)}")
+        prev_sev = changes.get('previous_severity')
+        new_sev = changes.get('new_severity')
+        if prev_sev and new_sev and prev_sev != new_sev:
+            parts.append(f"Severity: {_severity_label(prev_sev)} → {_severity_label(new_sev)}")
+        if changes.get('remarks_changed'):
+            parts.append('Resolution remarks updated')
+        if event == 'maintenance_ticket_admin_updated':
+            changed_fields = changes.get('changed_fields') or []
+            if changed_fields:
+                parts.append(f"Fields: {', '.join(str(f) for f in changed_fields)}")
+            parts.append('via Django Admin')
+        return '; '.join(parts) if parts else 'Ticket updated'
+    if event == 'maintenance_ticket_admin_deleted':
+        return 'Ticket deleted via Django Admin'
+    if event == 'repair_history_recorded':
+        return (
+            f"Repair recorded ({changes.get('repair_type') or '—'}, "
+            f"total: ₹{changes.get('total_cost') or '0.00'})"
+        )
+    if event == 'repair_history_admin_created':
+        return (
+            f"Repair created via Django Admin ({changes.get('repair_type') or '—'}, "
+            f"total: ₹{changes.get('total_cost') or '0.00'})"
+        )
+    if event == 'repair_history_admin_updated':
+        return (
+            f"Repair updated via Django Admin ({changes.get('repair_type') or '—'}, "
+            f"total: ₹{changes.get('total_cost') or '0.00'})"
+        )
+    if event == 'repair_history_admin_deleted':
+        return (
+            f"Repair deleted via Django Admin ({changes.get('repair_type') or '—'}, "
+            f"total: ₹{changes.get('total_cost') or '0.00'})"
+        )
+    if event:
+        return str(event).replace('_', ' ').capitalize()
+    return entry.get_action_display()
+
+
+def _user_can_manage_ticket(user, ticket: MaintenanceTicket) -> bool:
+    """Return True when an active user can manage the given ticket's effective laboratory."""
+    if not (
+        user is not None
+        and getattr(user, 'is_authenticated', False)
+        and getattr(user, 'is_active', False)
+    ):
+        return False
+    lab = get_ticket_laboratory(ticket)
+    if lab is None:
+        return bool(
+            getattr(user, 'is_superuser', False)
+            or getattr(user, 'role', None) == User.Role.ADMIN
+        )
+    return user_can_manage_laboratory(user, lab)
+
+
+def _build_ticket_manage_context(
+    ticket: MaintenanceTicket,
+    user,
+    *,
+    form=None,
+    repair_form=None,
+    open_repair_form: bool = False,
+) -> dict:
+    """Build consistent context for MaintenanceTicketManageView and RepairHistoryCreateView."""
+    is_manager = _user_can_manage_ticket(user, ticket)
+    is_scrapped = ticket.status == MaintenanceTicket.MaintenanceStatus.SCRAPPED
+    if form is None:
+        form = ComplaintStatusUpdateForm(
+            current_status=ticket.status,
+            initial={
+                'status': ticket.status,
+                'severity': ticket.severity,
+                'resolution_remarks': ticket.resolution_remarks,
+            },
+        )
+    if is_manager:
+        repairs = list(ticket.repair_history.all())
+        repair_total_cost = sum((r.total_cost for r in repairs), Decimal('0.00'))
+        repair_ids = [str(r.pk) for r in repairs]
+        if is_scrapped:
+            if repair_form is None:
+                open_repair_form = False
+        elif repair_form is None:
+            repair_form = RepairHistoryCreateForm(
+                initial={'completion_date': timezone.localdate()}
+            )
+        audit_filter = Q(
+            target_model='MaintenanceTicket',
+            target_object_id=str(ticket.pk),
+        ) | Q(
+            target_model='RepairHistory',
+            changes__ticket_number=ticket.ticket_number,
+        )
+        if repair_ids:
+            audit_filter |= Q(
+                target_model='RepairHistory',
+                target_object_id__in=repair_ids,
+            )
+        audit_qs = (
+            AuditLog.objects.filter(audit_filter)
+            .select_related('actor')
+            .order_by('-timestamp', '-id')
+        )
+        audit_total_count = audit_qs.count()
+        recent_audit_entries = [
+            {
+                'timestamp': entry.timestamp,
+                'actor_display': _safe_actor_display(entry.actor),
+                'action_display': entry.get_action_display(),
+                'summary': _format_audit_summary(entry),
+            }
+            for entry in audit_qs[:_AUDIT_PANEL_LIMIT]
+        ]
+    else:
+        repairs = []
+        repair_total_cost = Decimal('0.00')
+        repair_form = None
+        open_repair_form = False
+        audit_total_count = 0
+        recent_audit_entries = []
+
+    return {
+        'ticket': ticket,
+        'form': form,
+        'can_manage_ticket': is_manager,
+        'is_terminal_status': is_terminal_ticket_status(ticket.status),
+        'is_scrapped_ticket': is_scrapped,
+        'repair_history_entries': repairs,
+        'repair_total_cost': repair_total_cost,
+        'repair_form': repair_form,
+        'open_repair_form': open_repair_form,
+        'recent_audit_entries': recent_audit_entries,
+        'audit_total_count': audit_total_count,
+    }
+
+
+def _check_ticket_manage_permission(user, ticket: MaintenanceTicket):
+    if not _user_can_manage_ticket(user, ticket):
+        lab = get_ticket_laboratory(ticket)
+        if lab is None:
+            raise PermissionDenied('You do not have permission to manage this complaint.')
+        raise PermissionDenied('You are not assigned as the In-Charge for this laboratory.')
+
+
+class _SafePaginationMixin:
+    """Use Paginator.get_page() so invalid or out-of-range ?page= values return HTTP 200."""
+
+    def paginate_queryset(self, queryset, page_size):
+        paginator = self.get_paginator(
+            queryset,
+            page_size,
+            orphans=self.get_paginate_orphans(),
+            allow_empty_first_page=self.get_allow_empty(),
+        )
+        page_number = self.request.GET.get(self.page_kwarg) or 1
+        page = paginator.get_page(page_number)
+        return paginator, page, page.object_list, page.has_other_pages()
 
 
 class StudentProblemReportCreateView(RoleRequiredMixin, FormView):
@@ -98,20 +313,38 @@ class StudentProblemReportCreateView(RoleRequiredMixin, FormView):
         return super().form_valid(form)
 
 
-class StudentComplaintListView(RoleRequiredMixin, ListView):
+class StudentComplaintListView(RoleRequiredMixin, _SafePaginationMixin, ListView):
     """Lists only the logged-in student's own lab problem reports."""
 
     allowed_roles = (User.Role.STUDENT,)
     model = MaintenanceTicket
     template_name = 'maintenance/student_complaint_list.html'
     context_object_name = 'complaints'
+    paginate_by = _LIST_PAGE_SIZE
 
     def get_queryset(self):
-        return (
+        queryset = (
             MaintenanceTicket.objects.filter(reported_by=self.request.user)
             .select_related('laboratory', 'resource', 'resource__laboratory', 'updated_by')
-            .order_by('-created_at')
+            .order_by('-created_at', '-pk')
         )
+        query = (self.request.GET.get('q') or '').strip()
+        if query:
+            # Never search by asset_tag or reported_by PII for students.
+            queryset = queryset.filter(
+                Q(ticket_number__icontains=query)
+                | Q(title__icontains=query)
+                | Q(description__icontains=query)
+                | Q(resource__name__icontains=query)
+                | Q(laboratory__name__icontains=query)
+                | Q(laboratory__isnull=True, resource__laboratory__name__icontains=query)
+            )
+        return queryset
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        context['search_query'] = (self.request.GET.get('q') or '').strip()
+        return context
 
 
 class StudentComplaintDetailView(RoleRequiredMixin, DetailView):
@@ -134,18 +367,19 @@ class StudentComplaintDetailView(RoleRequiredMixin, DetailView):
         return obj
 
 
-class MaintenanceTicketListView(RoleRequiredMixin, ListView):
+class MaintenanceTicketListView(RoleRequiredMixin, _SafePaginationMixin, ListView):
     """Unified lab complaint & maintenance monitoring list for Lab In-Charge and Admin."""
 
     allowed_roles = (User.Role.LAB_INCHARGE, User.Role.ADMIN)
     model = MaintenanceTicket
     template_name = 'maintenance/ticket_list.html'
     context_object_name = 'tickets'
+    paginate_by = _LIST_PAGE_SIZE
 
     def get_queryset(self):
         queryset = MaintenanceTicket.objects.select_related(
             'laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by'
-        ).order_by('-created_at')
+        ).order_by('-created_at', '-pk')
         user = self.request.user
         if not (user.is_superuser or user.role == User.Role.ADMIN):
             queryset = queryset.filter(
@@ -157,6 +391,7 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
         status_filter = (self.request.GET.get('status') or '').strip()
         category_filter = (self.request.GET.get('category') or '').strip()
         severity_filter = (self.request.GET.get('severity') or '').strip()
+        query = (self.request.GET.get('q') or '').strip()
         self._invalid_lab_filter = False
 
         if raw_lab:
@@ -174,6 +409,18 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
             queryset = queryset.filter(category=category_filter)
         if severity_filter in MaintenanceTicket.Severity.values:
             queryset = queryset.filter(severity=severity_filter)
+        if query:
+            # Never allow searching by reporter email or university_id (USN).
+            queryset = queryset.filter(
+                Q(ticket_number__icontains=query)
+                | Q(title__icontains=query)
+                | Q(description__icontains=query)
+                | Q(resource__name__icontains=query)
+                | Q(laboratory__name__icontains=query)
+                | Q(laboratory__code__icontains=query)
+                | Q(laboratory__isnull=True, resource__laboratory__name__icontains=query)
+                | Q(laboratory__isnull=True, resource__laboratory__code__icontains=query)
+            )
         return queryset
 
     def get_context_data(self, **kwargs):
@@ -193,13 +440,14 @@ class MaintenanceTicketListView(RoleRequiredMixin, ListView):
             'selected_status': (self.request.GET.get('status') or '').strip(),
             'selected_category': (self.request.GET.get('category') or '').strip(),
             'selected_severity': (self.request.GET.get('severity') or '').strip(),
+            'search_query': (self.request.GET.get('q') or '').strip(),
             'invalid_laboratory': getattr(self, '_invalid_lab_filter', False),
         })
         return context
 
 
 class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
-    """Detail and status/remarks update view for Lab In-Charge (assigned labs) and Admin."""
+    """Detail and status/severity/remarks update view for Lab In-Charge and Admin."""
 
     allowed_roles = (User.Role.LAB_INCHARGE, User.Role.ADMIN)
     model = MaintenanceTicket
@@ -209,16 +457,17 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
     def get_queryset(self):
         return MaintenanceTicket.objects.select_related(
             'laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by'
-        ).prefetch_related('repair_history')
+        ).prefetch_related(
+            Prefetch(
+                'repair_history',
+                queryset=RepairHistory.objects.select_related('verified_by').order_by(
+                    '-completion_date', '-pk'
+                ),
+            )
+        )
 
     def _check_lab_permission(self, ticket):
-        lab = get_ticket_laboratory(ticket)
-        if lab is None:
-            if not (self.request.user.is_superuser or self.request.user.role == User.Role.ADMIN):
-                raise PermissionDenied('You do not have permission to manage this complaint.')
-            return
-        if not user_can_manage_laboratory(self.request.user, lab):
-            raise PermissionDenied('You are not assigned as the In-Charge for this laboratory.')
+        _check_ticket_manage_permission(self.request.user, ticket)
 
     def get_object(self, queryset=None):
         obj = super().get_object(queryset=queryset)
@@ -227,16 +476,15 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        if 'form' not in context:
-            context['form'] = ComplaintStatusUpdateForm(
-                current_status=self.object.status,
-                initial={
-                    'status': self.object.status,
-                    'severity': self.object.severity,
-                    'resolution_remarks': self.object.resolution_remarks,
-                },
+        context.update(
+            _build_ticket_manage_context(
+                self.object,
+                self.request.user,
+                form=kwargs.get('form'),
+                repair_form=kwargs.get('repair_form'),
+                open_repair_form=kwargs.get('open_repair_form', False),
             )
-        context['is_terminal_status'] = is_terminal_ticket_status(self.object.status)
+        )
         return context
 
     def post(self, request, *args, **kwargs):
@@ -296,13 +544,101 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
         return redirect('maintenance:ticket_detail', pk=updated.pk)
 
 
-class FacultyComplaintListView(RoleRequiredMixin, ListView):
+class RepairHistoryCreateView(RoleRequiredMixin, View):
+    """Append-only endpoint for Lab In-Charge / Admin to log a repair history entry."""
+
+    allowed_roles = (User.Role.LAB_INCHARGE, User.Role.ADMIN)
+
+    def _get_ticket(self, pk):
+        ticket = get_object_or_404(
+            MaintenanceTicket.objects.select_related(
+                'laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by'
+            ).prefetch_related(
+                Prefetch(
+                    'repair_history',
+                    queryset=RepairHistory.objects.select_related('verified_by').order_by(
+                        '-completion_date', '-pk'
+                    ),
+                )
+            ),
+            pk=pk,
+        )
+        _check_ticket_manage_permission(self.request.user, ticket)
+        return ticket
+
+    def get(self, request, pk, *args, **kwargs):
+        ticket = self._get_ticket(pk)
+        is_scrapped = ticket.status == MaintenanceTicket.MaintenanceStatus.SCRAPPED
+        return render(
+            request,
+            'maintenance/ticket_detail.html',
+            _build_ticket_manage_context(
+                ticket,
+                request.user,
+                open_repair_form=not is_scrapped,
+            ),
+        )
+
+    def post(self, request, pk, *args, **kwargs):
+        ticket = self._get_ticket(pk)
+        repair_form = RepairHistoryCreateForm(request.POST)
+        if not repair_form.is_valid():
+            return render(
+                request,
+                'maintenance/ticket_detail.html',
+                _build_ticket_manage_context(
+                    ticket,
+                    request.user,
+                    repair_form=repair_form,
+                    open_repair_form=True,
+                ),
+            )
+
+        cleaned = repair_form.cleaned_data
+        try:
+            repair = record_repair_history(
+                ticket=ticket,
+                actor=request.user,
+                action_taken=cleaned['action_taken'],
+                parts_replaced=cleaned.get('parts_replaced', ''),
+                repair_type=cleaned['repair_type'],
+                technician_name=cleaned['technician_name'],
+                labor_cost=cleaned['labor_cost'],
+                parts_cost=cleaned['parts_cost'],
+                invoice_number=cleaned.get('invoice_number', ''),
+                completion_date=cleaned['completion_date'],
+                post_repair_condition=cleaned['post_repair_condition'],
+                request=request,
+            )
+        except ValidationError as exc:
+            _attach_validation_error(repair_form, exc)
+            return render(
+                request,
+                'maintenance/ticket_detail.html',
+                _build_ticket_manage_context(
+                    ticket,
+                    request.user,
+                    repair_form=repair_form,
+                    open_repair_form=True,
+                ),
+            )
+
+        messages.success(
+            request,
+            f'Repair history entry recorded for complaint {ticket.ticket_number} '
+            f'(Total: ₹{repair.total_cost:.2f}).',
+        )
+        return redirect('maintenance:ticket_detail', pk=ticket.pk)
+
+
+class FacultyComplaintListView(RoleRequiredMixin, _SafePaginationMixin, ListView):
     """Read-only view for Faculty to inspect department labs and problem reports."""
 
     allowed_roles = (User.Role.FACULTY,)
     model = MaintenanceTicket
     template_name = 'maintenance/faculty_lab_reports.html'
     context_object_name = 'complaints'
+    paginate_by = _LIST_PAGE_SIZE
 
     def _get_department_labs(self):
         dept = self.request.user.department
@@ -312,14 +648,26 @@ class FacultyComplaintListView(RoleRequiredMixin, ListView):
 
     def get_queryset(self):
         labs = self._get_department_labs()
-        return (
+        queryset = (
             MaintenanceTicket.objects.filter(
                 Q(laboratory__in=labs)
                 | Q(laboratory__isnull=True, resource__laboratory__in=labs)
             )
             .select_related('laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by')
-            .order_by('-created_at')
+            .order_by('-created_at', '-pk')
         )
+        query = (self.request.GET.get('q') or '').strip()
+        if query:
+            # Never search by reporter PII or asset_tag for faculty.
+            queryset = queryset.filter(
+                Q(ticket_number__icontains=query)
+                | Q(title__icontains=query)
+                | Q(description__icontains=query)
+                | Q(resource__name__icontains=query)
+                | Q(laboratory__name__icontains=query)
+                | Q(laboratory__isnull=True, resource__laboratory__name__icontains=query)
+            )
+        return queryset
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
@@ -344,4 +692,5 @@ class FacultyComplaintListView(RoleRequiredMixin, ListView):
         for lab in labs:
             lab.open_tickets_count = open_counts.get(lab.pk, 0)
         context['department_labs'] = labs
+        context['search_query'] = (self.request.GET.get('q') or '').strip()
         return context

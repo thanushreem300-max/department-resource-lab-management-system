@@ -96,7 +96,7 @@
                 <h6 class="fw-bold text-navy mb-0"><i class="bi bi-sliders me-2 text-cyan-dark"></i>Update Status, Severity &amp; Remarks</h6>
             </div>
             <div class="p-4">
-                {% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}
+                {% if can_manage_ticket %}
                     {% if is_terminal_status %}
                         <div class="alert alert-light border small text-muted mb-3" role="note">
                             <i class="bi bi-lock me-1"></i>
@@ -104,7 +104,7 @@
                             Status transitions are locked; you may still update severity or resolution remarks.
                         </div>
                     {% endif %}
-                    <form method="post" novalidate>
+                    <form method="post" action="{% url 'maintenance:ticket_detail' ticket.pk %}" novalidate>
                         {% csrf_token %}
                         {{ form|crispy }}
                         <button type="submit" class="btn drlms-btn-navy fw-semibold mt-2 w-100">
@@ -118,4 +118,148 @@
         </div>
     </div>
 </div>
+
+{% if can_manage_ticket %}
+    <div class="drlms-card mt-4">
+        <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <h6 class="fw-bold text-navy mb-0">
+                <i class="bi bi-tools me-2 text-cyan-dark"></i>Repair History
+                <span class="badge drlms-navy-badge ms-1">{{ repair_history_entries|length }}</span>
+            </h6>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                {% if repair_history_entries %}
+                    <span class="badge bg-light text-dark border">Total Cost: ₹{{ repair_total_cost|floatformat:2 }}</span>
+                {% endif %}
+                {% if repair_form %}
+                    <button class="btn btn-sm drlms-btn-navy fw-semibold" type="button" data-bs-toggle="collapse" data-bs-target="#logRepairForm" aria-expanded="{% if open_repair_form or repair_form.errors %}true{% else %}false{% endif %}" aria-controls="logRepairForm">
+                        <i class="bi bi-plus-circle me-1"></i>Log Repair Entry
+                    </button>
+                {% elif is_scrapped_ticket %}
+                    <span class="badge bg-light text-muted border">Repair logging disabled (Scrapped)</span>
+                {% endif %}
+            </div>
+        </div>
+
+        {% if is_scrapped_ticket and not repair_form %}
+            <div class="px-4 py-3 border-bottom drlms-surface-muted small text-muted">
+                <i class="bi bi-slash-circle me-1"></i>
+                New repair history entries cannot be recorded because this ticket is marked as <strong>Scrapped</strong>.
+            </div>
+        {% endif %}
+
+        {% if repair_form %}
+            <div class="collapse {% if open_repair_form or repair_form.errors %}show{% endif %} border-bottom drlms-surface-muted" id="logRepairForm">
+                <div class="p-4">
+                    <h6 class="fw-bold text-navy small mb-3">Record Repair Entry (Append-Only)</h6>
+                    <form method="post" action="{% url 'maintenance:repair_add' ticket.pk %}" novalidate>
+                        {% csrf_token %}
+                        <div class="row g-3">
+                            <div class="col-md-6">{{ repair_form.action_taken|as_crispy_field }}</div>
+                            <div class="col-md-6">{{ repair_form.technician_name|as_crispy_field }}</div>
+                            <div class="col-md-4">{{ repair_form.repair_type|as_crispy_field }}</div>
+                            <div class="col-md-4">{{ repair_form.completion_date|as_crispy_field }}</div>
+                            <div class="col-md-4">{{ repair_form.post_repair_condition|as_crispy_field }}</div>
+                            <div class="col-md-4">{{ repair_form.labor_cost|as_crispy_field }}</div>
+                            <div class="col-md-4">{{ repair_form.parts_cost|as_crispy_field }}</div>
+                            <div class="col-md-4">{{ repair_form.invoice_number|as_crispy_field }}</div>
+                            <div class="col-12">{{ repair_form.parts_replaced|as_crispy_field }}</div>
+                        </div>
+                        {% if repair_form.non_field_errors %}
+                            <div class="alert alert-danger small py-2 mt-2">{{ repair_form.non_field_errors }}</div>
+                        {% endif %}
+                        <div class="d-flex justify-content-end mt-2">
+                            <button type="submit" class="btn btn-sm drlms-btn-navy fw-semibold px-3">
+                                <i class="bi bi-check2-circle me-1"></i>Record Repair Entry
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        {% endif %}
+
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Type</th>
+                        <th>Action Taken</th>
+                        <th>Parts Replaced</th>
+                        <th>Technician</th>
+                        <th>Invoice #</th>
+                        <th class="text-end">Labor</th>
+                        <th class="text-end">Parts</th>
+                        <th class="text-end">Total</th>
+                        <th>Condition</th>
+                        <th>Verified By</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for repair in repair_history_entries %}
+                        <tr>
+                            <td class="small text-nowrap">{{ repair.completion_date|date:"d M Y" }}</td>
+                            <td class="small">{{ repair.get_repair_type_display }}</td>
+                            <td class="small fw-semibold text-navy">{{ repair.action_taken }}</td>
+                            <td class="small text-muted">{{ repair.parts_replaced|default:"—" }}</td>
+                            <td class="small">{{ repair.technician_name }}</td>
+                            <td class="small text-muted">{{ repair.invoice_number|default:"—" }}</td>
+                            <td class="small text-end text-nowrap">₹{{ repair.labor_cost|floatformat:2 }}</td>
+                            <td class="small text-end text-nowrap">₹{{ repair.parts_cost|floatformat:2 }}</td>
+                            <td class="small text-end fw-semibold text-navy text-nowrap">₹{{ repair.total_cost|floatformat:2 }}</td>
+                            <td class="small">{{ repair.get_post_repair_condition_display }}</td>
+                            <td class="small text-muted">
+                                {% if repair.verified_by %}
+                                    {{ repair.verified_by.get_full_name|default:repair.verified_by.username }}
+                                {% else %}—{% endif %}
+                            </td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="11" class="text-center text-muted py-4 small">No repair history entries recorded for this complaint yet.</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="drlms-card mt-4">
+        <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <h6 class="fw-bold text-navy mb-0"><i class="bi bi-journal-check me-2 text-cyan-dark"></i>Recent Audit History</h6>
+            <span class="badge bg-light text-dark border">
+                {% if audit_total_count and audit_total_count > recent_audit_entries|length %}
+                    Latest {{ recent_audit_entries|length }} of {{ audit_total_count }}
+                {% else %}
+                    Latest {{ recent_audit_entries|length }}
+                {% endif %}
+            </span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th>Timestamp</th>
+                        <th>Actor</th>
+                        <th>Action</th>
+                        <th>Summary</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entry in recent_audit_entries %}
+                        <tr>
+                            <td class="small text-muted text-nowrap">{{ entry.timestamp|date:"d M Y, H:i" }}</td>
+                            <td class="small fw-semibold text-navy">{{ entry.actor_display }}</td>
+                            <td><span class="badge bg-light text-dark border">{{ entry.action_display }}</span></td>
+                            <td class="small text-muted">{{ entry.summary }}</td>
+                        </tr>
+                    {% empty %}
+                        <tr>
+                            <td colspan="4" class="text-center text-muted py-4 small">No audit entries recorded for this complaint yet.</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+{% endif %}
 {% endblock %}

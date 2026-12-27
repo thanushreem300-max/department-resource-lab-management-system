@@ -1,12 +1,14 @@
+from decimal import Decimal
+
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import IntegrityError, transaction
+from django.db import DataError, IntegrityError, transaction
 from django.utils import timezone
 
 from apps.core.audit import log_audit_event
 from apps.core.models import AuditLog
 from apps.departments.models import Laboratory
 from apps.inventory.models import Resource
-from apps.maintenance.models import MaintenanceTicket
+from apps.maintenance.models import MaintenanceTicket, RepairHistory
 from apps.users.models import User
 from apps.users.permissions import user_can_manage_laboratory
 
@@ -352,3 +354,107 @@ def update_maintenance_ticket_status(
     ):
         setattr(ticket, field_name, getattr(locked, field_name))
     return locked
+
+
+def record_repair_history(
+    *,
+    ticket: MaintenanceTicket,
+    actor,
+    action_taken: str,
+    repair_type: str,
+    technician_name: str,
+    completion_date,
+    labor_cost=Decimal('0.00'),
+    parts_cost=Decimal('0.00'),
+    parts_replaced: str = '',
+    invoice_number: str = '',
+    post_repair_condition: str = 'GOOD',
+    request=None,
+) -> RepairHistory:
+    """
+    Atomically append a RepairHistory record for a maintenance ticket and log its AuditLog entry.
+
+    - Locks the parent MaintenanceTicket row with select_for_update(of=('self',)).
+    - Enforces manager authorization (active ADMIN/superuser or assigned LAB_INCHARGE).
+    - Blocks recording repairs against SCRAPPED tickets.
+    - Assigns verified_by=actor strictly server-side.
+    - Delegates decimal/cost validation (including max total <= 99999999.99) to RepairHistory.full_clean().
+    """
+    if ticket is None or not getattr(ticket, 'pk', None):
+        raise ValidationError("A saved maintenance ticket is required.")
+    if not _is_active_authenticated_user(actor):
+        raise PermissionDenied("Authentication is required to record repair history.")
+
+    clean_action = (action_taken or '').strip()
+    clean_technician = (technician_name or '').strip()
+    clean_parts = (parts_replaced or '').strip()
+    clean_invoice = (invoice_number or '').strip()
+
+    field_errors = {}
+    if not clean_action:
+        field_errors['action_taken'] = "Describe the corrective action taken."
+    if not clean_technician:
+        field_errors['technician_name'] = "Enter the technician or service agency name."
+    if repair_type not in RepairHistory.RepairType.values:
+        field_errors['repair_type'] = "Select a valid repair source."
+    if completion_date is None:
+        field_errors['completion_date'] = "Select a service completion date."
+    valid_conditions = {
+        choice[0] for choice in RepairHistory._meta.get_field('post_repair_condition').choices
+    }
+    if post_repair_condition not in valid_conditions:
+        field_errors['post_repair_condition'] = "Select a valid post-repair condition."
+    if field_errors:
+        raise ValidationError(field_errors)
+
+    try:
+        with transaction.atomic():
+            locked = (
+                MaintenanceTicket.objects.select_for_update(of=('self',))
+                .select_related('laboratory', 'resource', 'resource__laboratory')
+                .filter(pk=ticket.pk)
+                .first()
+            )
+            if locked is None:
+                raise ValidationError("Selected maintenance ticket could not be found.")
+            _authorize_ticket_manager(actor, locked)
+            if locked.status == _STATUS.SCRAPPED:
+                raise ValidationError(
+                    "Cannot record repair history for a scrapped maintenance ticket."
+                )
+
+            repair = RepairHistory(
+                ticket=locked,
+                action_taken=clean_action,
+                parts_replaced=clean_parts or None,
+                repair_type=repair_type,
+                technician_name=clean_technician,
+                labor_cost=labor_cost,
+                parts_cost=parts_cost,
+                invoice_number=clean_invoice or None,
+                completion_date=completion_date,
+                post_repair_condition=post_repair_condition,
+                verified_by=actor,
+            )
+            repair.full_clean()
+            repair.save()
+
+            log_audit_event(
+                actor=actor,
+                action=AuditLog.AuditAction.CREATE,
+                target=repair,
+                request=request,
+                changes={
+                    'event': 'repair_history_recorded',
+                    'source': 'portal',
+                    'ticket_number': locked.ticket_number,
+                    'repair_type': repair.repair_type,
+                    'total_cost': str(repair.total_cost),
+                    'completion_date': repair.completion_date.isoformat(),
+                },
+            )
+        return repair
+    except (IntegrityError, DataError) as exc:
+        raise ValidationError(
+            "Unable to record the repair history entry due to a database constraint conflict. Please try again."
+        ) from exc

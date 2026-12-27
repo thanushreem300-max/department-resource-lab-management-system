@@ -1,7 +1,7 @@
 from decimal import Decimal, InvalidOperation
 import uuid
 from django.conf import settings
-from django.core.exceptions import ValidationError
+from django.core.exceptions import NON_FIELD_ERRORS, ValidationError
 from django.db import models
 from django.utils import timezone
 
@@ -172,6 +172,8 @@ class MaintenanceTicket(models.Model):
 
 
 class RepairHistory(models.Model):
+    MAX_COST_VALUE = Decimal('99999999.99')
+
     class RepairType(models.TextChoices):
         INTERNAL = 'INTERNAL', 'Internal Department Technician'
         VENDOR = 'VENDOR', 'Third-Party Service Vendor'
@@ -294,12 +296,22 @@ class RepairHistory(models.Model):
         if parsed < 0:
             errors[field_name] = f"{label} cannot be negative."
             return None
+        if parsed > self.MAX_COST_VALUE:
+            errors[field_name] = f"{label} cannot exceed {self.MAX_COST_VALUE}."
+            return None
         return parsed
 
     def _validate_and_compute(self):
         errors = {}
         labor = self._parse_nonneg_decimal(self.labor_cost, "Labor cost", 'labor_cost', errors)
         parts = self._parse_nonneg_decimal(self.parts_cost, "Parts cost", 'parts_cost', errors)
+        total = None
+        if labor is not None and parts is not None:
+            total = labor + parts
+            if total > self.MAX_COST_VALUE:
+                errors[NON_FIELD_ERRORS] = (
+                    f"Total cost (labor + parts) cannot exceed {self.MAX_COST_VALUE}."
+                )
 
         if self.verified_by_id:
             verifier = self.verified_by
@@ -317,7 +329,7 @@ class RepairHistory(models.Model):
 
         self.labor_cost = labor
         self.parts_cost = parts
-        self.total_cost = labor + parts
+        self.total_cost = total
 
     def clean(self):
         super().clean()

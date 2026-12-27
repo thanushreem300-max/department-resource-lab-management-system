@@ -1,9 +1,11 @@
+from decimal import Decimal
+
 from django import forms
 from django.core.exceptions import ValidationError
 
 from apps.departments.models import Laboratory
 from apps.inventory.models import Resource
-from apps.maintenance.models import MaintenanceTicket
+from apps.maintenance.models import MaintenanceTicket, RepairHistory
 from apps.maintenance.services import get_allowed_next_statuses
 
 
@@ -118,3 +120,93 @@ class ComplaintStatusUpdateForm(forms.Form):
 
     def clean_resolution_remarks(self):
         return (self.cleaned_data.get('resolution_remarks') or '').strip()
+
+
+class RepairHistoryCreateForm(forms.Form):
+    """Append-only form for Lab In-Charge / Admin to record repair history entries."""
+
+    action_taken = forms.CharField(
+        max_length=255,
+        label='Corrective Action Taken',
+        widget=forms.TextInput(attrs={'placeholder': 'e.g., Replaced power supply unit'}),
+    )
+    parts_replaced = forms.CharField(
+        required=False,
+        label='Parts & Part Numbers Replaced (Optional)',
+        widget=forms.Textarea(
+            attrs={
+                'rows': 2,
+                'placeholder': 'List any components or part numbers replaced...',
+            }
+        ),
+    )
+    repair_type = forms.ChoiceField(
+        choices=RepairHistory.RepairType.choices,
+        label='Repair Source',
+        initial=RepairHistory.RepairType.INTERNAL,
+    )
+    technician_name = forms.CharField(
+        max_length=150,
+        label='Technician / Service Agency',
+        widget=forms.TextInput(attrs={'placeholder': 'Technician or vendor name'}),
+    )
+    labor_cost = forms.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal('0.00'),
+        initial=Decimal('0.00'),
+        label='Labor Cost (₹)',
+    )
+    parts_cost = forms.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal('0.00'),
+        initial=Decimal('0.00'),
+        label='Parts & Materials Cost (₹)',
+    )
+    invoice_number = forms.CharField(
+        max_length=100,
+        required=False,
+        label='Work Order / Invoice Number (Optional)',
+    )
+    completion_date = forms.DateField(
+        label='Completion Date',
+        widget=forms.DateInput(attrs={'type': 'date'}),
+    )
+    post_repair_condition = forms.ChoiceField(
+        choices=RepairHistory._meta.get_field('post_repair_condition').choices,
+        initial='GOOD',
+        label='Condition Post-Testing',
+    )
+
+    def clean_action_taken(self):
+        value = (self.cleaned_data.get('action_taken') or '').strip()
+        if not value:
+            raise ValidationError('Describe the corrective action taken.')
+        return value
+
+    def clean_technician_name(self):
+        value = (self.cleaned_data.get('technician_name') or '').strip()
+        if not value:
+            raise ValidationError('Enter the technician or service agency name.')
+        return value
+
+    def clean_parts_replaced(self):
+        return (self.cleaned_data.get('parts_replaced') or '').strip()
+
+    def clean_invoice_number(self):
+        return (self.cleaned_data.get('invoice_number') or '').strip()
+
+    def clean(self):
+        cleaned_data = super().clean()
+        labor_cost = cleaned_data.get('labor_cost')
+        parts_cost = cleaned_data.get('parts_cost')
+        if (
+            labor_cost is not None
+            and parts_cost is not None
+            and (labor_cost + parts_cost) > RepairHistory.MAX_COST_VALUE
+        ):
+            raise ValidationError(
+                f"Total cost (labor + parts) cannot exceed {RepairHistory.MAX_COST_VALUE}."
+            )
+        return cleaned_data
