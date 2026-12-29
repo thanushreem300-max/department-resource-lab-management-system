@@ -32,16 +32,35 @@
 </div>
 
 <div class="row g-3 mb-4">
-    <div class="col-sm-6 col-xl-3">
-        <div class="drlms-stat-card accent-cyan p-3 h-100">
-            <div class="d-flex justify-content-between align-items-center">
-                <span class="text-muted small fw-semibold text-uppercase">Available Assets</span>
-                <i class="bi bi-box-seam text-cyan-dark fs-5"></i>
+    <div class="col-6 col-md-4 col-xl">
+        <a href="{% url 'inventory:resource_list' %}?availability=available" class="text-decoration-none d-block h-100">
+            <div class="drlms-stat-card accent-cyan p-3 h-100">
+                <div class="d-flex justify-content-between align-items-center">
+                    <span class="text-muted small fw-semibold text-uppercase">Available Assets</span>
+                    <i class="bi bi-check-circle-fill text-success fs-5"></i>
+                </div>
+                <div class="d-flex align-items-baseline justify-content-between mt-2">
+                    <div class="h3 fw-bold text-navy mb-0">{{ available_resources_count }}</div>
+                    <span class="badge bg-success badge-status">Available</span>
+                </div>
             </div>
-            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ available_resources_count }}</div>
-        </div>
+        </a>
     </div>
-    <div class="col-sm-6 col-xl-3">
+    <div class="col-6 col-md-4 col-xl">
+        <a href="{% url 'inventory:resource_list' %}?availability=unavailable" class="text-decoration-none d-block h-100">
+            <div class="drlms-stat-card p-3 h-100">
+                <div class="d-flex justify-content-between align-items-center">
+                    <span class="text-muted small fw-semibold text-uppercase">Not Available Assets</span>
+                    <i class="bi bi-x-circle-fill text-danger fs-5"></i>
+                </div>
+                <div class="d-flex align-items-baseline justify-content-between mt-2">
+                    <div class="h3 fw-bold text-navy mb-0">{{ unavailable_resources_count }}</div>
+                    <span class="badge bg-danger badge-status">Not Available</span>
+                </div>
+            </div>
+        </a>
+    </div>
+    <div class="col-6 col-md-4 col-xl">
         <div class="drlms-stat-card p-3 h-100">
             <div class="d-flex justify-content-between align-items-center">
                 <span class="text-muted small fw-semibold text-uppercase">Open Complaints</span>
@@ -50,7 +69,7 @@
             <div class="h3 fw-bold text-navy mt-2 mb-0">{{ open_complaints_count }}</div>
         </div>
     </div>
-    <div class="col-sm-6 col-xl-3">
+    <div class="col-6 col-md-6 col-xl">
         <div class="drlms-stat-card p-3 h-100">
             <div class="d-flex justify-content-between align-items-center">
                 <span class="text-muted small fw-semibold text-uppercase">Resolved Complaints</span>
@@ -59,7 +78,7 @@
             <div class="h3 fw-bold text-navy mt-2 mb-0">{{ resolved_complaints_count }}</div>
         </div>
     </div>
-    <div class="col-sm-6 col-xl-3">
+    <div class="col-12 col-md-6 col-xl">
         <a href="{% url 'departments:reservation_list' %}" class="text-decoration-none d-block h-100">
             <div class="drlms-stat-card p-3 h-100">
                 <div class="d-flex justify-content-between align-items-center">

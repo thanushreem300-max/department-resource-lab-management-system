@@ -1077,3 +1077,93 @@ class InstitutionalContextAndSettingsTests(TestCase):
         })
         self.assertEqual(valid_prod.returncode, 0, msg=valid_prod.stderr)
         self.assertEqual(valid_prod.stdout.strip(), 'False True False')
+
+
+class StudentDashboardAvailabilitySummaryTests(TestCase):
+    def setUp(self):
+        from apps.departments.models import Department, Laboratory
+        from apps.inventory.models import Resource, ResourceCategory
+        from apps.users.models import User
+
+        self.dept = Department.objects.create(name='AI & ML', code='AIML')
+        self.lab_active = Laboratory.objects.create(
+            department=self.dept,
+            name='Active Lab',
+            code='AIML-721A',
+            building='Main',
+            room_number='721A',
+            is_active=True,
+        )
+        self.lab_inactive = Laboratory.objects.create(
+            department=self.dept,
+            name='Inactive Lab',
+            code='AIML-721B',
+            building='Main',
+            room_number='721B',
+            is_active=False,
+        )
+        self.cat = ResourceCategory.objects.create(
+            name='Computer Equipment',
+            slug='computer-equipment',
+            is_consumable=False,
+        )
+        self.student = User.objects.create_user(
+            username='dash_student',
+            email='dash_student@college.edu',
+            university_id='DASH-STU-01',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept,
+            must_change_password=False,
+        )
+        # 3 available, 2 unavailable in active lab
+        Resource.objects.create(
+            asset_tag='TAG-DASH-1',
+            name='Desktop Group A',
+            category=self.cat,
+            laboratory=self.lab_active,
+            quantity=5,
+            available_quantity=3,
+            status=Resource.ResourceStatus.AVAILABLE,
+            storage_location='Rack 1',
+        )
+        # 4 in maintenance (unavailable)
+        Resource.objects.create(
+            asset_tag='TAG-DASH-2',
+            name='Desktop Group B',
+            category=self.cat,
+            laboratory=self.lab_active,
+            quantity=4,
+            available_quantity=0,
+            status=Resource.ResourceStatus.IN_MAINTENANCE,
+            storage_location='Rack 2',
+        )
+        # 2 in inactive lab (unavailable to students)
+        Resource.objects.create(
+            asset_tag='TAG-DASH-3',
+            name='Desktop Group C',
+            category=self.cat,
+            laboratory=self.lab_inactive,
+            quantity=2,
+            available_quantity=2,
+            status=Resource.ResourceStatus.AVAILABLE,
+            storage_location='Rack 3',
+        )
+
+    def test_student_dashboard_displays_matching_available_and_not_available_counts(self):
+        self.client.force_login(self.student)
+        dash = self.client.get(reverse('core:student_dashboard'))
+        self.assertEqual(dash.status_code, 200)
+        self.assertEqual(dash.context['available_resources_count'], 3)
+        self.assertEqual(dash.context['unavailable_resources_count'], 8)
+        self.assertContains(dash, 'Available Assets')
+        self.assertContains(dash, 'Not Available Assets')
+        self.assertContains(dash, 'badge bg-success badge-status')
+        self.assertContains(dash, 'badge bg-danger badge-status')
+        self.assertNotContains(dash, 'TAG-DASH-1')
+
+        # Matches Inventory Catalog totals
+        cat_resp = self.client.get(reverse('inventory:resource_list'))
+        self.assertEqual(cat_resp.status_code, 200)
+        self.assertEqual(cat_resp.context['available_physical_units'], 3)
+        self.assertEqual(cat_resp.context['total_physical_units'], 11)

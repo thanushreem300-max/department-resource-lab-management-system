@@ -55,6 +55,17 @@ class StudentDashboardView(RoleRequiredMixin, TemplateView):
         )
         my_reservations = LabReservation.objects.filter(requested_by=user).select_related('laboratory')
 
+        total_units = Resource.objects.aggregate(total=Sum('quantity'))['total'] or 0
+        available_units = (
+            Resource.objects.filter(
+                status=Resource.ResourceStatus.AVAILABLE,
+                available_quantity__gt=0,
+                laboratory__is_active=True,
+            ).aggregate(total=Sum('available_quantity'))['total']
+            or 0
+        )
+        unavailable_units = max(0, total_units - available_units)
+
         context.update({
             'recent_complaints': my_complaints[:5],
             'total_complaints_count': my_complaints.count(),
@@ -64,14 +75,8 @@ class StudentDashboardView(RoleRequiredMixin, TemplateView):
             ).count(),
             'recent_reservations': my_reservations[:5],
             'reservations_count': my_reservations.count(),
-            'available_resources_count': (
-                Resource.objects.filter(
-                    status=Resource.ResourceStatus.AVAILABLE,
-                    available_quantity__gt=0,
-                    laboratory__is_active=True,
-                ).aggregate(total=Sum('available_quantity'))['total']
-                or 0
-            ),
+            'available_resources_count': available_units,
+            'unavailable_resources_count': unavailable_units,
         })
         return context
 
