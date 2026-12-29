@@ -77,6 +77,13 @@ class StudentDashboardView(RoleRequiredMixin, TemplateView):
             'reservations_count': my_reservations.count(),
             'available_resources_count': available_units,
             'unavailable_resources_count': unavailable_units,
+            'software_installation_guides': [
+                {
+                    'title': 'Jupyter Notebook Installation',
+                    'description': 'Watch this demonstration to learn how to install Jupyter Notebook.',
+                    'video_path': 'videos/jupyter-notebook-installation.mp4',
+                },
+            ],
         })
         return context
 

@@ -1167,3 +1167,77 @@ class StudentDashboardAvailabilitySummaryTests(TestCase):
         self.assertEqual(cat_resp.status_code, 200)
         self.assertEqual(cat_resp.context['available_physical_units'], 3)
         self.assertEqual(cat_resp.context['total_physical_units'], 11)
+
+
+class StudentDashboardSoftwareGuidanceTests(TestCase):
+    def setUp(self):
+        from apps.departments.models import Department
+        from apps.users.models import User
+
+        self.dept = Department.objects.create(name='AI & ML', code='AIML')
+        self.student = User.objects.create_user(
+            username='guide_student',
+            email='guide_student@college.edu',
+            university_id='GUIDE-STU-01',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept,
+            must_change_password=False,
+        )
+        self.faculty = User.objects.create_user(
+            username='guide_faculty',
+            email='guide_faculty@college.edu',
+            university_id='GUIDE-FAC-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=self.dept,
+            must_change_password=False,
+        )
+        self.incharge = User.objects.create_user(
+            username='guide_incharge',
+            email='guide_incharge@college.edu',
+            university_id='GUIDE-LAB-01',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=self.dept,
+            must_change_password=False,
+        )
+        self.admin = User.objects.create_user(
+            username='guide_admin',
+            email='guide_admin@college.edu',
+            university_id='GUIDE-ADM-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            department=self.dept,
+            must_change_password=False,
+        )
+
+    def test_video_file_exists_and_student_dashboard_renders_guidance(self):
+        from django.conf import settings
+
+        video_file = settings.BASE_DIR / 'static' / 'videos' / 'jupyter-notebook-installation.mp4'
+        self.assertTrue(video_file.is_file())
+        self.assertGreater(video_file.stat().st_size, 0)
+
+        self.client.force_login(self.student)
+        resp = self.client.get(reverse('core:student_dashboard'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Guidance to Install Software')
+        self.assertContains(resp, 'Jupyter Notebook Installation')
+        self.assertContains(resp, 'Watch this demonstration to learn how to install Jupyter Notebook.')
+        self.assertContains(resp, 'videos/jupyter-notebook-installation.mp4')
+        self.assertContains(resp, '<video ')
+        self.assertContains(resp, 'controls')
+        self.assertNotContains(resp, 'autoplay')
+
+    def test_other_portals_do_not_show_student_software_guidance(self):
+        for actor, url_name in (
+            (self.faculty, 'core:faculty_dashboard'),
+            (self.incharge, 'core:lab_incharge_dashboard'),
+            (self.admin, 'core:admin_dashboard'),
+        ):
+            self.client.force_login(actor)
+            resp = self.client.get(reverse(url_name))
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotContains(resp, 'Guidance to Install Software')
+            self.assertNotContains(resp, 'jupyter-notebook-installation.mp4')
