@@ -9,7 +9,7 @@
         <p class="text-muted small mb-0">
             {{ user.get_full_name|default:user.username }}
             &bull; ID: <strong class="text-navy">{{ user.university_id }}</strong>
-            &bull; {{ portal_department.name|default:"Dept. of Artificial Intelligence & Machine Learning" }}
+            &bull; {{ portal_department.name|default:"Department Not Assigned" }}
         </p>
     </div>
     <div class="d-flex flex-wrap gap-2">
@@ -21,6 +21,12 @@
         </a>
         <a href="{% url 'inventory:resource_list' %}" class="btn btn-sm btn-outline-dark">
             <i class="bi bi-box-seam me-1"></i>Inventory
+        </a>
+        <a href="{% url 'workstations:workstation_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-pc-display me-1"></i>Workstations
+        </a>
+        <a href="{% url 'workstations:requirement_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-list-check me-1"></i>Software Requirements
         </a>
         <a href="{% url 'users:user_create' %}" class="btn btn-sm btn-outline-dark">
             <i class="bi bi-person-plus me-1"></i>Provision User

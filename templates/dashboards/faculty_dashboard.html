@@ -9,7 +9,7 @@
         <p class="text-muted small mb-0">
             {{ user.get_full_name|default:user.username }}
             &bull; Employee ID: <strong class="text-navy">{{ user.university_id }}</strong>
-            &bull; {% if user.department %}{{ user.department.name }}{% else %}Dept. of Artificial Intelligence &amp; Machine Learning{% endif %}
+            &bull; {% if user.department %}{{ user.department.name }}{% else %}Department Not Assigned{% endif %}
         </p>
     </div>
     <div class="d-flex flex-wrap gap-2">
@@ -22,6 +22,12 @@
         <a href="{% url 'departments:reservation_schedule' %}" class="btn btn-sm btn-outline-dark">
             <i class="bi bi-calendar3 me-1"></i>View Lab Schedule
         </a>
+        <a href="{% url 'workstations:workstation_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-pc-display me-1"></i>Workstations
+        </a>
+        <a href="{% url 'workstations:requirement_list' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-list-check me-1"></i>Software Requirements
+        </a>
         <a href="{% url 'maintenance:faculty_reports' %}" class="btn btn-sm btn-outline-secondary">
             <i class="bi bi-clipboard-data me-1"></i>Lab Reports
         </a>
@@ -30,6 +36,13 @@
         </a>
     </div>
 </div>
+
+{% if not has_department %}
+    <div class="alert alert-warning border small mb-4" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>
+        Your account is not assigned to a department, so no department laboratories, workstations, or problem reports are visible. Please contact an administrator.
+    </div>
+{% endif %}
 
 <div class="row g-3 mb-4">
     <div class="col-sm-6 col-lg-3">
@@ -99,6 +112,8 @@
                                         {{ item.laboratory.name }}
                                     {% elif item.resource %}
                                         {{ item.resource.laboratory.name }}
+                                    {% elif item.workstation %}
+                                        {{ item.workstation.laboratory.name }}
                                     {% else %}—{% endif %}
                                 </td>
                                 <td class="small">{{ item.get_category_display }}</td>

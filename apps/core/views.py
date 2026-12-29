@@ -43,7 +43,14 @@ class StudentDashboardView(RoleRequiredMixin, TemplateView):
         user = self.request.user
         my_complaints = (
             MaintenanceTicket.objects.filter(reported_by=user)
-            .select_related('laboratory', 'resource', 'resource__laboratory', 'updated_by')
+            .select_related(
+                'laboratory',
+                'resource',
+                'resource__laboratory',
+                'workstation',
+                'workstation__laboratory',
+                'updated_by',
+            )
             .order_by('-created_at')
         )
         my_reservations = LabReservation.objects.filter(requested_by=user).select_related('laboratory')
@@ -90,12 +97,25 @@ class FacultyDashboardView(RoleRequiredMixin, TemplateView):
             MaintenanceTicket.objects.filter(
                 Q(laboratory__in=department_labs)
                 | Q(laboratory__isnull=True, resource__laboratory__in=department_labs)
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory__in=department_labs,
+                )
             )
-            .select_related('laboratory', 'resource', 'resource__laboratory', 'reported_by')
+            .select_related(
+                'laboratory',
+                'resource',
+                'resource__laboratory',
+                'workstation',
+                'workstation__laboratory',
+                'reported_by',
+            )
             .order_by('-created_at')
         )
 
         context.update({
+            'has_department': bool(target_dept),
             'department_labs': department_labs,
             'department_labs_count': department_labs.count(),
             'relevant_complaints': relevant_complaints[:10],
@@ -131,9 +151,21 @@ class LabInChargeDashboardView(RoleRequiredMixin, TemplateView):
             MaintenanceTicket.objects.filter(
                 Q(laboratory__in=managed_labs)
                 | Q(laboratory__isnull=True, resource__laboratory__in=managed_labs)
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory__in=managed_labs,
+                )
             )
             .exclude(status__in=TERMINAL_TICKET_STATUSES)
-            .select_related('laboratory', 'resource', 'resource__laboratory', 'reported_by')
+            .select_related(
+                'laboratory',
+                'resource',
+                'resource__laboratory',
+                'workstation',
+                'workstation__laboratory',
+                'reported_by',
+            )
             .order_by('-created_at')
         )
 

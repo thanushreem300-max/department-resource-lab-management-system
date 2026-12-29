@@ -1,6 +1,7 @@
 from decimal import Decimal
 import datetime
 
+from django.contrib import admin
 from django.core.management import call_command
 from django.db.models import Sum
 from django.test import TestCase
@@ -9,7 +10,13 @@ from django.db import connection
 from django.urls import reverse
 
 from apps.departments.models import Department, Laboratory
-from apps.inventory.models import InstalledSoftware, Resource, ResourceCategory
+from apps.inventory.models import (
+    ConsumableDisbursement,
+    ConsumableItem,
+    InstalledSoftware,
+    Resource,
+    ResourceCategory,
+)
 from apps.users.models import User
 
 
@@ -482,7 +489,7 @@ class StudentCategoryInventoryTests(TestCase):
         self.assertEqual(card['available_quantity'], 0)
         self.assertEqual(card['total_quantity'], 5)
         self.assertEqual(card['status_label'], 'Unavailable')
-        self.assertContains(detail, '<span class="badge bg-secondary badge-status flex-shrink-0">Unavailable</span>', html=True)
+        self.assertContains(detail, '<span class="badge bg-danger badge-status flex-shrink-0">Not Available</span>', html=True)
         self.assertNotContains(detail, 'BIT-ZERO-01')
 
         # Also appears under Currently Unavailable filter (and not Available Only)
@@ -535,3 +542,341 @@ class StudentCategoryInventoryTests(TestCase):
             self.client.get(reverse('inventory:resource_list'))
 
         self.assertEqual(len(q_after), len(q_before))
+
+
+class InventoryAdminSecurityTests(TestCase):
+    def setUp(self):
+        self.student = User.objects.create_user(
+            username='adminsec_student',
+            email='adminsec_student@college.edu',
+            university_id='SEC-STU-01',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            must_change_password=False,
+        )
+        self.faculty = User.objects.create_user(
+            username='adminsec_faculty',
+            email='adminsec_faculty@college.edu',
+            university_id='SEC-FAC-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            must_change_password=False,
+        )
+        self.incharge = User.objects.create_user(
+            username='adminsec_incharge',
+            email='adminsec_incharge@college.edu',
+            university_id='SEC-LAB-01',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            must_change_password=False,
+        )
+        self.admin_user = User.objects.create_user(
+            username='adminsec_admin',
+            email='adminsec_admin@college.edu',
+            university_id='SEC-ADM-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            must_change_password=False,
+        )
+        self.inactive_admin = User.objects.create_user(
+            username='adminsec_inactive',
+            email='adminsec_inactive@college.edu',
+            university_id='SEC-ADM-02',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            must_change_password=False,
+        )
+        self.inactive_admin.is_active = False
+        self.inactive_admin.save(update_fields=['is_active'])
+
+        self.superuser = User.objects.create_superuser(
+            username='adminsec_superuser',
+            email='adminsec_superuser@college.edu',
+            university_id='SEC-SUP-01',
+            password='Password123!',
+        )
+        self.inactive_superuser = User.objects.create_superuser(
+            username='adminsec_inactive_superuser',
+            email='adminsec_inactive_superuser@college.edu',
+            university_id='SEC-SUP-02',
+            password='Password123!',
+        )
+        self.inactive_superuser.is_active = False
+        self.inactive_superuser.save(update_fields=['is_active'])
+
+        self.models = (
+            ResourceCategory,
+            Resource,
+            InstalledSoftware,
+            ConsumableItem,
+            ConsumableDisbursement,
+        )
+
+    def test_only_active_admin_can_access_inventory_admin_permissions(self):
+        denied_users = (
+            self.student,
+            self.faculty,
+            self.incharge,
+            self.inactive_admin,
+        )
+
+        for model in self.models:
+            model_admin = admin.site._registry[model]
+
+            for user in denied_users:
+                with self.subTest(model=model.__name__, user=user.username):
+                    request = type('Request', (), {'user': user})()
+                    self.assertFalse(model_admin.has_module_permission(request))
+                    self.assertFalse(model_admin.has_view_permission(request))
+                    self.assertFalse(model_admin.has_add_permission(request))
+                    self.assertFalse(model_admin.has_change_permission(request))
+                    self.assertFalse(model_admin.has_delete_permission(request))
+
+    def test_active_admin_has_expected_inventory_admin_permissions(self):
+        for model in self.models:
+            model_admin = admin.site._registry[model]
+            request = type('Request', (), {'user': self.admin_user})()
+
+            with self.subTest(model=model.__name__):
+                self.assertTrue(model_admin.has_module_permission(request))
+                self.assertTrue(model_admin.has_view_permission(request))
+
+                if model is ConsumableDisbursement:
+                    self.assertFalse(model_admin.has_add_permission(request))
+                    self.assertFalse(model_admin.has_change_permission(request))
+                    self.assertFalse(model_admin.has_delete_permission(request))
+                else:
+                    self.assertTrue(model_admin.has_add_permission(request))
+                    self.assertTrue(model_admin.has_change_permission(request))
+                    self.assertTrue(model_admin.has_delete_permission(request))
+
+    def test_direct_inventory_admin_changelists_reject_non_admin_roles(self):
+        users = (
+            self.student,
+            self.faculty,
+            self.incharge,
+            self.inactive_admin,
+        )
+
+        for model in self.models:
+            url = reverse(
+                f'admin:{model._meta.app_label}_{model._meta.model_name}_changelist'
+            )
+
+            for user in users:
+                with self.subTest(model=model.__name__, user=user.username):
+                    self.client.force_login(user)
+                    response = self.client.get(url)
+                    self.assertNotEqual(response.status_code, 200)
+
+    def test_active_admin_can_open_inventory_admin_changelists(self):
+        self.client.force_login(self.admin_user)
+
+        for model in self.models:
+            url = reverse(
+                f'admin:{model._meta.app_label}_{model._meta.model_name}_changelist'
+            )
+
+            with self.subTest(model=model.__name__):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+
+    def test_active_superuser_has_expected_inventory_admin_permissions(self):
+        for model in self.models:
+            model_admin = admin.site._registry[model]
+            request = type('Request', (), {'user': self.superuser})()
+
+            with self.subTest(model=model.__name__):
+                self.assertTrue(model_admin.has_module_permission(request))
+                self.assertTrue(model_admin.has_view_permission(request))
+
+                if model is ConsumableDisbursement:
+                    self.assertFalse(model_admin.has_add_permission(request))
+                    self.assertFalse(model_admin.has_change_permission(request))
+                    self.assertFalse(model_admin.has_delete_permission(request))
+                else:
+                    self.assertTrue(model_admin.has_add_permission(request))
+                    self.assertTrue(model_admin.has_change_permission(request))
+                    self.assertTrue(model_admin.has_delete_permission(request))
+
+    def test_inactive_superuser_is_denied_inventory_admin_permissions(self):
+        for model in self.models:
+            model_admin = admin.site._registry[model]
+            request = type('Request', (), {'user': self.inactive_superuser})()
+
+            with self.subTest(model=model.__name__):
+                self.assertFalse(model_admin.has_module_permission(request))
+                self.assertFalse(model_admin.has_view_permission(request))
+                self.assertFalse(model_admin.has_add_permission(request))
+                self.assertFalse(model_admin.has_change_permission(request))
+                self.assertFalse(model_admin.has_delete_permission(request))
+
+    def test_active_superuser_can_open_inventory_admin_changelists(self):
+        self.client.force_login(self.superuser)
+
+        for model in self.models:
+            url = reverse(
+                f'admin:{model._meta.app_label}_{model._meta.model_name}_changelist'
+            )
+
+            with self.subTest(model=model.__name__):
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+
+    def test_inactive_superuser_cannot_open_inventory_admin_changelists(self):
+        self.client.force_login(self.inactive_superuser)
+
+        for model in self.models:
+            url = reverse(
+                f'admin:{model._meta.app_label}_{model._meta.model_name}_changelist'
+            )
+
+            with self.subTest(model=model.__name__):
+                response = self.client.get(url)
+                self.assertNotEqual(response.status_code, 200)
+
+
+class StudentInventoryAvailabilityFilterTests(TestCase):
+    def setUp(self):
+        self.dept = Department.objects.create(
+            name='Artificial Intelligence & Machine Learning',
+            code='AIML',
+        )
+        self.lab_a = Laboratory.objects.create(
+            department=self.dept,
+            name='John McCarthy Lab',
+            code='AIML-721A',
+            building='Main',
+            room_number='721A',
+            is_active=True,
+        )
+        self.lab_b = Laboratory.objects.create(
+            department=self.dept,
+            name='A.M. Turing Lab',
+            code='AIML-721B',
+            building='Main',
+            room_number='721B',
+            is_active=True,
+        )
+        self.student = User.objects.create_user(
+            username='avail_student',
+            email='avail_student@college.edu',
+            university_id='AVAIL-STU-01',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            department=self.dept,
+            must_change_password=False,
+        )
+        self.cat_comp = ResourceCategory.objects.create(
+            name='Computer Equipment',
+            slug='computer-equipment',
+            is_consumable=False,
+        )
+        self.cat_av = ResourceCategory.objects.create(
+            name='Audio Visual Equipment',
+            slug='audio-visual-equipment',
+            is_consumable=False,
+        )
+        self.res_avail_a = Resource.objects.create(
+            asset_tag='TAG-AVAIL-01',
+            name='RTX Workstation',
+            category=self.cat_comp,
+            laboratory=self.lab_a,
+            brand='Dell',
+            model_number='Precision 7920',
+            quantity=5,
+            available_quantity=3,
+            status=Resource.ResourceStatus.AVAILABLE,
+            storage_location='Rack A1',
+        )
+        self.res_unavail_a = Resource.objects.create(
+            asset_tag='TAG-UNAVAIL-01',
+            name='Broken Oscilloscope',
+            category=self.cat_av,
+            laboratory=self.lab_a,
+            brand='Tektronix',
+            model_number='TBS1052B',
+            quantity=2,
+            available_quantity=0,
+            status=Resource.ResourceStatus.IN_MAINTENANCE,
+            storage_location='Rack B2',
+        )
+        self.res_unavail_b = Resource.objects.create(
+            asset_tag='TAG-UNAVAIL-02',
+            name='Reserved Projector',
+            category=self.cat_av,
+            laboratory=self.lab_b,
+            brand='Epson',
+            model_number='EB-X41',
+            quantity=1,
+            available_quantity=0,
+            status=Resource.ResourceStatus.RESERVED,
+            storage_location='Rack C1',
+        )
+        self.client.force_login(self.student)
+
+    def test_unfiltered_preserves_category_first_catalogue(self):
+        resp = self.client.get(reverse('inventory:resource_list'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.context['is_student_filtered'])
+        self.assertContains(resp, 'Browse by Category')
+        self.assertContains(resp, 'Computer Equipment')
+        self.assertContains(resp, 'Audio Visual Equipment')
+
+    def test_availability_filters_and_badges_on_student_catalog(self):
+        url = reverse('inventory:resource_list')
+
+        # All Resources
+        resp_all = self.client.get(url, {'availability': 'all'})
+        self.assertEqual(resp_all.status_code, 200)
+        self.assertTrue(resp_all.context['is_student_filtered'])
+        self.assertContains(resp_all, 'RTX Workstation')
+        self.assertContains(resp_all, 'Broken Oscilloscope')
+        self.assertContains(resp_all, 'Reserved Projector')
+        self.assertContains(resp_all, 'badge bg-success badge-status')
+        self.assertContains(resp_all, 'badge bg-danger badge-status')
+        self.assertContains(resp_all, 'Not Available')
+
+        # Available only
+        resp_avail = self.client.get(url, {'availability': 'available'})
+        self.assertContains(resp_avail, 'RTX Workstation')
+        self.assertNotContains(resp_avail, 'Broken Oscilloscope')
+        self.assertNotContains(resp_avail, 'Reserved Projector')
+
+        # Not Available only
+        resp_unavail = self.client.get(url, {'availability': 'unavailable'})
+        self.assertNotContains(resp_unavail, 'RTX Workstation')
+        self.assertContains(resp_unavail, 'Broken Oscilloscope')
+        self.assertContains(resp_unavail, 'Reserved Projector')
+
+    def test_availability_combines_with_search_category_and_lab_filters_and_preserves_privacy(self):
+        url = reverse('inventory:resource_list')
+
+        # Combine availability=unavailable + laboratory=lab_a
+        resp_lab = self.client.get(url, {'availability': 'unavailable', 'laboratory': str(self.lab_a.pk)})
+        self.assertContains(resp_lab, 'Broken Oscilloscope')
+        self.assertNotContains(resp_lab, 'Reserved Projector')
+        self.assertNotContains(resp_lab, 'RTX Workstation')
+
+        # Combine availability=unavailable + category + search q
+        resp_combo = self.client.get(url, {
+            'availability': 'unavailable',
+            'category': 'audio-visual-equipment',
+            'q': 'Projector',
+        })
+        self.assertContains(resp_combo, 'Reserved Projector')
+        self.assertNotContains(resp_combo, 'Broken Oscilloscope')
+
+        # Category detail page also uses Available / Not Available badges
+        cat_resp = self.client.get(
+            reverse('inventory:category_detail', args=['audio-visual-equipment']),
+            {'availability': 'unavailable'},
+        )
+        self.assertEqual(cat_resp.status_code, 200)
+        self.assertContains(cat_resp, 'badge bg-danger badge-status')
+        self.assertContains(cat_resp, 'Not Available')
+
+        # Student privacy: asset tags never exposed and cannot be probed via search
+        self.assertNotContains(resp_lab, 'TAG-UNAVAIL-01')
+        tag_probe = self.client.get(url, {'q': 'TAG-AVAIL-01', 'availability': 'all'})
+        self.assertNotContains(tag_probe, 'RTX Workstation')

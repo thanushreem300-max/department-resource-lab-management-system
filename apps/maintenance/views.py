@@ -29,6 +29,7 @@ from apps.maintenance.services import (
 )
 from apps.users.models import User
 from apps.users.permissions import RoleRequiredMixin, user_can_manage_laboratory
+from apps.workstations.models import Workstation
 
 _AUDIT_PANEL_LIMIT = 20
 _LIST_PAGE_SIZE = 20
@@ -267,10 +268,41 @@ class StudentProblemReportCreateView(RoleRequiredMixin, FormView):
     template_name = 'maintenance/student_report_form.html'
     success_url = reverse_lazy('maintenance:student_list')
 
+    def get_initial(self):
+        initial = super().get_initial()
+        if self.request.method != 'GET':
+            return initial
+
+        ws_uuid = _parse_uuid(self.request.GET.get('workstation'))
+        if ws_uuid is not None:
+            workstation = (
+                Workstation.objects.filter(
+                    pk=ws_uuid,
+                    laboratory__is_active=True,
+                )
+                .exclude(status=Workstation.OperationalStatus.DECOMMISSIONED)
+                .exclude(resource__status=Resource.ResourceStatus.DECOMMISSIONED)
+                .select_related('laboratory', 'resource')
+                .first()
+            )
+            if workstation is not None:
+                initial['workstation'] = workstation
+                initial['laboratory'] = workstation.laboratory
+                initial['resource'] = workstation.resource
+                return initial
+
+        lab_uuid = _parse_uuid(self.request.GET.get('laboratory'))
+        if lab_uuid is not None:
+            lab = Laboratory.objects.filter(pk=lab_uuid, is_active=True).first()
+            if lab is not None:
+                initial['laboratory'] = lab
+        return initial
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         resources = (
             Resource.objects.filter(laboratory__is_active=True)
+            .exclude(status=Resource.ResourceStatus.DECOMMISSIONED)
             .select_related('laboratory')
             .order_by('laboratory__room_number', 'name')
         )
@@ -287,7 +319,29 @@ class StudentProblemReportCreateView(RoleRequiredMixin, FormView):
             }
             for res in resources
         ]
+        workstations = (
+            Workstation.objects.filter(laboratory__is_active=True)
+            .exclude(status=Workstation.OperationalStatus.DECOMMISSIONED)
+            .exclude(resource__status=Resource.ResourceStatus.DECOMMISSIONED)
+            .select_related('laboratory', 'resource')
+            .order_by('laboratory__room_number', 'code')
+        )
+        # Student-safe labels: code and seat location only; omit hostname, IP, asset_tag.
+        ws_payload = [
+            {
+                'id': str(ws.pk),
+                'laboratory_id': str(ws.laboratory_id),
+                'resource_id': str(ws.resource_id),
+                'label': (
+                    f"{ws.code} — {ws.seat_location}"
+                    if ws.seat_location
+                    else ws.code
+                ),
+            }
+            for ws in workstations
+        ]
         context['resources_data'] = payload
+        context['workstations_data'] = ws_payload
         return context
 
     def form_valid(self, form):
@@ -298,6 +352,7 @@ class StudentProblemReportCreateView(RoleRequiredMixin, FormView):
                 laboratory=cleaned['laboratory'],
                 category=cleaned['category'],
                 resource=cleaned.get('resource'),
+                workstation=cleaned.get('workstation'),
                 title=cleaned['title'],
                 description=cleaned['description'],
                 request=self.request,
@@ -325,7 +380,14 @@ class StudentComplaintListView(RoleRequiredMixin, _SafePaginationMixin, ListView
     def get_queryset(self):
         queryset = (
             MaintenanceTicket.objects.filter(reported_by=self.request.user)
-            .select_related('laboratory', 'resource', 'resource__laboratory', 'updated_by')
+            .select_related(
+                'laboratory',
+                'resource',
+                'resource__laboratory',
+                'workstation',
+                'workstation__laboratory',
+                'updated_by',
+            )
             .order_by('-created_at', '-pk')
         )
         query = (self.request.GET.get('q') or '').strip()
@@ -336,8 +398,14 @@ class StudentComplaintListView(RoleRequiredMixin, _SafePaginationMixin, ListView
                 | Q(title__icontains=query)
                 | Q(description__icontains=query)
                 | Q(resource__name__icontains=query)
+                | Q(workstation__code__icontains=query)
                 | Q(laboratory__name__icontains=query)
                 | Q(laboratory__isnull=True, resource__laboratory__name__icontains=query)
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory__name__icontains=query,
+                )
             )
         return queryset
 
@@ -357,7 +425,13 @@ class StudentComplaintDetailView(RoleRequiredMixin, DetailView):
 
     def get_queryset(self):
         return MaintenanceTicket.objects.select_related(
-            'laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by'
+            'laboratory',
+            'resource',
+            'resource__laboratory',
+            'workstation',
+            'workstation__laboratory',
+            'reported_by',
+            'updated_by',
         )
 
     def get_object(self, queryset=None):
@@ -378,13 +452,24 @@ class MaintenanceTicketListView(RoleRequiredMixin, _SafePaginationMixin, ListVie
 
     def get_queryset(self):
         queryset = MaintenanceTicket.objects.select_related(
-            'laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by'
+            'laboratory',
+            'resource',
+            'resource__laboratory',
+            'workstation',
+            'workstation__laboratory',
+            'reported_by',
+            'updated_by',
         ).order_by('-created_at', '-pk')
         user = self.request.user
         if not (user.is_superuser or user.role == User.Role.ADMIN):
             queryset = queryset.filter(
                 Q(laboratory__in_charge=user)
                 | Q(laboratory__isnull=True, resource__laboratory__in_charge=user)
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory__in_charge=user,
+                )
             )
 
         raw_lab = (self.request.GET.get('laboratory') or '').strip()
@@ -402,6 +487,11 @@ class MaintenanceTicketListView(RoleRequiredMixin, _SafePaginationMixin, ListVie
             queryset = queryset.filter(
                 Q(laboratory_id=lab_uuid)
                 | Q(laboratory__isnull=True, resource__laboratory_id=lab_uuid)
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory_id=lab_uuid,
+                )
             )
         if status_filter in MaintenanceTicket.MaintenanceStatus.values:
             queryset = queryset.filter(status=status_filter)
@@ -416,10 +506,21 @@ class MaintenanceTicketListView(RoleRequiredMixin, _SafePaginationMixin, ListVie
                 | Q(title__icontains=query)
                 | Q(description__icontains=query)
                 | Q(resource__name__icontains=query)
+                | Q(workstation__code__icontains=query)
                 | Q(laboratory__name__icontains=query)
                 | Q(laboratory__code__icontains=query)
                 | Q(laboratory__isnull=True, resource__laboratory__name__icontains=query)
                 | Q(laboratory__isnull=True, resource__laboratory__code__icontains=query)
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory__name__icontains=query,
+                )
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory__code__icontains=query,
+                )
             )
         return queryset
 
@@ -456,7 +557,13 @@ class MaintenanceTicketManageView(RoleRequiredMixin, DetailView):
 
     def get_queryset(self):
         return MaintenanceTicket.objects.select_related(
-            'laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by'
+            'laboratory',
+            'resource',
+            'resource__laboratory',
+            'workstation',
+            'workstation__laboratory',
+            'reported_by',
+            'updated_by',
         ).prefetch_related(
             Prefetch(
                 'repair_history',
@@ -552,7 +659,13 @@ class RepairHistoryCreateView(RoleRequiredMixin, View):
     def _get_ticket(self, pk):
         ticket = get_object_or_404(
             MaintenanceTicket.objects.select_related(
-                'laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by'
+                'laboratory',
+                'resource',
+                'resource__laboratory',
+                'workstation',
+                'workstation__laboratory',
+                'reported_by',
+                'updated_by',
             ).prefetch_related(
                 Prefetch(
                     'repair_history',
@@ -652,8 +765,21 @@ class FacultyComplaintListView(RoleRequiredMixin, _SafePaginationMixin, ListView
             MaintenanceTicket.objects.filter(
                 Q(laboratory__in=labs)
                 | Q(laboratory__isnull=True, resource__laboratory__in=labs)
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory__in=labs,
+                )
             )
-            .select_related('laboratory', 'resource', 'resource__laboratory', 'reported_by', 'updated_by')
+            .select_related(
+                'laboratory',
+                'resource',
+                'resource__laboratory',
+                'workstation',
+                'workstation__laboratory',
+                'reported_by',
+                'updated_by',
+            )
             .order_by('-created_at', '-pk')
         )
         query = (self.request.GET.get('q') or '').strip()
@@ -664,8 +790,14 @@ class FacultyComplaintListView(RoleRequiredMixin, _SafePaginationMixin, ListView
                 | Q(title__icontains=query)
                 | Q(description__icontains=query)
                 | Q(resource__name__icontains=query)
+                | Q(workstation__code__icontains=query)
                 | Q(laboratory__name__icontains=query)
                 | Q(laboratory__isnull=True, resource__laboratory__name__icontains=query)
+                | Q(
+                    laboratory__isnull=True,
+                    resource__isnull=True,
+                    workstation__laboratory__name__icontains=query,
+                )
             )
         return queryset
 
@@ -680,17 +812,28 @@ class FacultyComplaintListView(RoleRequiredMixin, _SafePaginationMixin, ListView
                 MaintenanceTicket.objects.filter(
                     Q(laboratory_id__in=lab_ids)
                     | Q(laboratory__isnull=True, resource__laboratory_id__in=lab_ids)
+                    | Q(
+                        laboratory__isnull=True,
+                        resource__isnull=True,
+                        workstation__laboratory_id__in=lab_ids,
+                    )
                 )
                 .exclude(status__in=TERMINAL_TICKET_STATUSES)
-                .values_list('id', 'laboratory_id', 'resource__laboratory_id')
+                .values_list(
+                    'id',
+                    'laboratory_id',
+                    'resource__laboratory_id',
+                    'workstation__laboratory_id',
+                )
                 .distinct()
             )
-            for _ticket_id, direct_lab_id, resource_lab_id in open_ticket_labs:
-                target_lab_id = direct_lab_id or resource_lab_id
+            for _ticket_id, direct_lab_id, resource_lab_id, ws_lab_id in open_ticket_labs:
+                target_lab_id = direct_lab_id or resource_lab_id or ws_lab_id
                 if target_lab_id in lab_id_set:
                     open_counts[target_lab_id] = open_counts.get(target_lab_id, 0) + 1
         for lab in labs:
             lab.open_tickets_count = open_counts.get(lab.pk, 0)
         context['department_labs'] = labs
+        context['has_department'] = bool(self.request.user.department_id)
         context['search_query'] = (self.request.GET.get('q') or '').strip()
         return context

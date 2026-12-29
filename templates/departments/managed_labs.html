@@ -10,9 +10,14 @@
         </h2>
         <p class="text-muted small mb-0">Manage capacity, workstation count, safety guidelines, and operational status.</p>
     </div>
-    <a href="{% url 'dashboard' %}" class="btn btn-sm btn-outline-secondary">
-        <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
-    </a>
+    <div class="d-flex flex-wrap gap-2">
+        <a href="{% url 'workstations:workstation_list' %}" class="btn btn-sm btn-outline-dark">
+            <i class="bi bi-pc-display me-1"></i>Workstations
+        </a>
+        <a href="{% url 'dashboard' %}" class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-arrow-left me-1"></i>Back to Dashboard
+        </a>
+    </div>
 </div>
 
 <div class="row g-3">
@@ -34,9 +39,17 @@
                     <li class="mb-1"><i class="bi bi-pc-display me-2 text-cyan-dark"></i>Workstations: <strong class="text-navy">{{ lab.total_workstations }}</strong></li>
                     <li><i class="bi bi-person-check me-2 text-cyan-dark"></i>In-Charge: <strong class="text-navy">{% if lab.in_charge %}{{ lab.in_charge.get_full_name|default:lab.in_charge.username }}{% else %}Unassigned{% endif %}</strong></li>
                 </ul>
-                <a href="{% url 'departments:manage_lab' lab.pk %}" class="btn btn-sm drlms-btn-navy fw-semibold mt-auto">
-                    <i class="bi bi-sliders me-1"></i>Manage Laboratory
-                </a>
+                <div class="d-flex flex-wrap gap-2 mt-auto">
+                    <a href="{% url 'departments:manage_lab' lab.pk %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+                        <i class="bi bi-sliders me-1"></i>Manage Laboratory
+                    </a>
+                    <a href="{% url 'workstations:workstation_list' %}?laboratory={{ lab.pk|urlencode }}" class="btn btn-sm btn-outline-dark">
+                        <i class="bi bi-pc-display me-1"></i>Workstations
+                    </a>
+                    <a href="{% url 'workstations:requirement_list' %}?laboratory={{ lab.pk|urlencode }}" class="btn btn-sm btn-outline-secondary">
+                        <i class="bi bi-list-check me-1"></i>Software Policies
+                    </a>
+                </div>
             </div>
         </div>
     {% empty %}

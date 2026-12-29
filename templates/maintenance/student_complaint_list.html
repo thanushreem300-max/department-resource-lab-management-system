@@ -58,6 +58,8 @@
                                 {{ item.laboratory.name }} ({{ item.laboratory.room_number }})
                             {% elif item.resource %}
                                 {{ item.resource.laboratory.name }} ({{ item.resource.laboratory.room_number }})
+                            {% elif item.workstation %}
+                                {{ item.workstation.laboratory.name }} ({{ item.workstation.laboratory.room_number }})
                             {% else %}&mdash;{% endif %}
                         </td>
                         <td class="small">{{ item.get_category_display }}</td>

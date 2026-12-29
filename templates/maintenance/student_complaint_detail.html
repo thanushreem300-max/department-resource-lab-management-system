@@ -37,6 +37,8 @@
                 {{ complaint.laboratory.name }} (Room {{ complaint.laboratory.room_number }})
             {% elif complaint.resource %}
                 {{ complaint.resource.laboratory.name }} (Room {{ complaint.resource.laboratory.room_number }})
+            {% elif complaint.workstation %}
+                {{ complaint.workstation.laboratory.name }} (Room {{ complaint.workstation.laboratory.room_number }})
             {% else %}&mdash;{% endif %}
         </dd>
 
@@ -51,6 +53,13 @@
                 General Laboratory Facility
             {% endif %}
         </dd>
+
+        {% if complaint.workstation %}
+            <dt class="col-sm-3 text-muted mb-2">Workstation</dt>
+            <dd class="col-sm-9 mb-2">
+                {{ complaint.workstation.code }}{% if complaint.workstation.seat_location %} ({{ complaint.workstation.seat_location }}){% endif %}
+            </dd>
+        {% endif %}
 
         <dt class="col-sm-3 text-muted mb-2">Description</dt>
         <dd class="col-sm-9 mb-2">{{ complaint.description }}</dd>

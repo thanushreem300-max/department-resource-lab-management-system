@@ -32,6 +32,8 @@
                             {{ ticket.laboratory.name }} (Room {{ ticket.laboratory.room_number }})
                         {% elif ticket.resource %}
                             {{ ticket.resource.laboratory.name }} (Room {{ ticket.resource.laboratory.room_number }})
+                        {% elif ticket.workstation %}
+                            {{ ticket.workstation.laboratory.name }} (Room {{ ticket.workstation.laboratory.room_number }})
                         {% else %}&mdash;{% endif %}
                     </dd>
 
@@ -54,6 +56,19 @@
 
                     <dt class="col-sm-4 text-muted mb-2">Affected Equipment</dt>
                     <dd class="col-sm-8 mb-2">{{ ticket.resource|default:"General Laboratory Facility" }}</dd>
+
+                    {% if ticket.workstation %}
+                        <dt class="col-sm-4 text-muted mb-2">Affected Workstation</dt>
+                        <dd class="col-sm-8 mb-2">
+                            <a href="{% url 'workstations:workstation_detail' ticket.workstation.pk %}" class="fw-semibold text-navy text-decoration-none">
+                                {{ ticket.workstation.code }}
+                            </a>
+                            {% if ticket.workstation.seat_location %}
+                                <span class="text-muted">({{ ticket.workstation.seat_location }})</span>
+                            {% endif %}
+                            <span class="badge bg-light text-dark border ms-1">{{ ticket.workstation.get_status_display }}</span>
+                        </dd>
+                    {% endif %}
 
                     <dt class="col-sm-4 text-muted mb-2">Reported By</dt>
                     <dd class="col-sm-8 mb-2">

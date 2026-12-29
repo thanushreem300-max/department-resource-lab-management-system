@@ -19,6 +19,7 @@ urlpatterns = [
     path('inventory/', include('apps.inventory.urls')),
     path('maintenance/', include('apps.maintenance.urls')),
     path('workstations/', include('apps.workstations.urls')),
+    path('facilities/', include('apps.facilities.urls')),
 ]
 
 if settings.DEBUG:

@@ -8,8 +8,9 @@ from pathlib import Path
 
 from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.db.models.functions import Lower
 
 from apps.core.audit import log_audit_event
@@ -28,6 +29,126 @@ from apps.users.validators import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class AdminAccountProtectionError(ValidationError):
+    """Raised when an operation would violate admin self-protection or last-admin invariants."""
+
+
+def is_admin_role_or_superuser(user: User | None) -> bool:
+    """Return True when the user holds ADMIN role or superuser privileges."""
+    return bool(
+        user is not None
+        and (
+            getattr(user, 'is_superuser', False)
+            or getattr(user, 'role', None) == User.Role.ADMIN
+        )
+    )
+
+
+def lock_active_admin_pks(extra_user_pks=()) -> list:
+    """Lock target user rows and active ADMIN/superuser rows in deterministic PK order."""
+    extra_pk_set = {pk for pk in extra_user_pks if pk is not None}
+    active_admin_q = Q(is_active=True) & (Q(is_superuser=True) | Q(role=User.Role.ADMIN))
+    query_filter = active_admin_q | Q(pk__in=extra_pk_set) if extra_pk_set else active_admin_q
+    locked_rows = list(
+        User.objects.select_for_update()
+        .filter(query_filter)
+        .order_by('pk')
+        .values_list('pk', 'is_active', 'is_superuser', 'role')
+    )
+    return [
+        pk
+        for pk, is_active, is_superuser, role in locked_rows
+        if is_active and (is_superuser or role == User.Role.ADMIN)
+    ]
+
+
+def lock_active_admin_pks_for_actor(*, actor, extra_user_pks=()) -> list:
+    """Lock target/active-admin rows in PK order and raise PermissionDenied if actor is inactive/non-admin."""
+    active_admin_pks = lock_active_admin_pks(extra_user_pks=extra_user_pks)
+    actor_pk = getattr(actor, 'pk', None) if actor is not None else None
+    if actor_pk is not None and actor_pk not in active_admin_pks:
+        raise PermissionDenied(
+            'Your administrator account is no longer active; changes were not saved.'
+        )
+    return active_admin_pks
+
+
+def get_admin_update_errors(
+    *,
+    target_pk,
+    actor,
+    next_is_active: bool,
+    next_role: str | None,
+    next_is_superuser: bool,
+) -> list[tuple[str | None, str]]:
+    """Validate an admin/account status or role update under an active-admin row lock."""
+    if target_pk is None:
+        return []
+
+    actor_pk = getattr(actor, 'pk', None) if actor is not None else None
+    is_self = actor_pk is not None and target_pk == actor_pk
+    will_be_admin = bool(next_is_superuser or next_role == User.Role.ADMIN)
+
+    with transaction.atomic():
+        active_admin_pks = lock_active_admin_pks(extra_user_pks=[target_pk])
+        if not (next_is_active and will_be_admin):
+            if is_self and not next_is_active:
+                return [(
+                    'is_active',
+                    'You cannot deactivate your own active administrator account.',
+                )]
+
+            if target_pk in active_admin_pks and not any(pk != target_pk for pk in active_admin_pks):
+                if not next_is_active:
+                    msg = (
+                        'You cannot deactivate your own account because no other active administrator exists.'
+                        if is_self
+                        else 'You cannot deactivate this account because no other active administrator exists.'
+                    )
+                    return [('is_active', msg)]
+                msg = (
+                    'You cannot demote your own account because no other active administrator exists.'
+                    if is_self
+                    else 'You cannot demote this account because no other active administrator exists.'
+                )
+                return [('role', msg)]
+
+        if actor_pk is not None and actor_pk not in active_admin_pks:
+            return [(
+                None,
+                'Your administrator account is no longer active; changes were not saved.',
+            )]
+
+    return []
+
+
+def validate_admin_account_deletion(*, target_pks, actor) -> None:
+    """Lock targets and active admins in PK order; protect self, AuditLog, and >=1 admin."""
+    target_pk_set = {pk for pk in target_pks if pk is not None}
+    if not target_pk_set:
+        return
+
+    actor_pk = getattr(actor, 'pk', None) if actor is not None else None
+    if actor_pk is not None and actor_pk in target_pk_set:
+        raise AdminAccountProtectionError('You cannot delete your own account.')
+
+    with transaction.atomic():
+        active_admin_pks = lock_active_admin_pks(extra_user_pks=target_pk_set)
+        if any(pk in target_pk_set for pk in active_admin_pks):
+            if not any(pk not in target_pk_set for pk in active_admin_pks):
+                raise AdminAccountProtectionError(
+                    'You cannot delete the last active administrator account.'
+                )
+        if actor_pk is not None and actor_pk not in active_admin_pks:
+            raise AdminAccountProtectionError(
+                'Your administrator account is no longer active; deletion aborted.'
+            )
+        if AuditLog.objects.filter(actor_id__in=target_pk_set).exists():
+            raise AdminAccountProtectionError(
+                'Users with immutable audit log entries cannot be deleted; deactivate the account instead.'
+            )
 
 _REQUIRED_CSV_COLUMNS = ('university_id', 'first_name', 'last_name', 'email')
 _TEMP_PASSWORD_ALPHABET_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ'

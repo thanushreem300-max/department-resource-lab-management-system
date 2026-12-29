@@ -36,6 +36,7 @@
     </div>
 </div>
 {{ resources_data|json_script:"maintenance-resources-data" }}
+{{ workstations_data|json_script:"maintenance-workstations-data" }}
 {% endblock %}
 
 {% block extra_js %}
@@ -43,10 +44,15 @@
 document.addEventListener('DOMContentLoaded', function () {
     const labSelect = document.getElementById('id_laboratory');
     const resourceSelect = document.getElementById('id_resource');
+    const workstationSelect = document.getElementById('id_workstation');
     const dataEl = document.getElementById('maintenance-resources-data');
+    const wsDataEl = document.getElementById('maintenance-workstations-data');
     if (!labSelect || !resourceSelect || !dataEl) return;
 
     const allResources = JSON.parse(dataEl.textContent || '[]');
+    const allWorkstations = wsDataEl ? JSON.parse(wsDataEl.textContent || '[]') : [];
+    let autoSelectedResourceId = '';
+    let resourceWasAutoSelected = false;
 
     function filterEquipmentByLab() {
         const selectedLab = labSelect.value;
@@ -73,8 +79,89 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
-    labSelect.addEventListener('change', filterEquipmentByLab);
+    function filterWorkstationsByLab() {
+        if (!workstationSelect) return;
+        const selectedLab = labSelect.value;
+        const previousWsVal = workstationSelect.value;
+
+        workstationSelect.innerHTML = '';
+        const emptyWsOpt = document.createElement('option');
+        emptyWsOpt.value = '';
+        emptyWsOpt.textContent = 'None / General Equipment or Facility';
+        workstationSelect.appendChild(emptyWsOpt);
+
+        const filteredWs = selectedLab
+            ? allWorkstations.filter(function (item) { return item.laboratory_id === selectedLab; })
+            : allWorkstations;
+
+        filteredWs.forEach(function (item) {
+            const opt = document.createElement('option');
+            opt.value = item.id;
+            opt.textContent = item.label;
+            if (item.id === previousWsVal) {
+                opt.selected = true;
+            }
+            workstationSelect.appendChild(opt);
+        });
+    }
+
+    function syncResourceFromWorkstation() {
+        if (!workstationSelect) return;
+        const wsId = workstationSelect.value;
+        if (!wsId) {
+            if (resourceWasAutoSelected && resourceSelect.value === autoSelectedResourceId) {
+                resourceSelect.value = '';
+            }
+            autoSelectedResourceId = '';
+            resourceWasAutoSelected = false;
+            return;
+        }
+        const match = allWorkstations.find(function (item) { return item.id === wsId; });
+        if (!match || !match.resource_id) return;
+        const currentRes = resourceSelect.value;
+        if (!currentRes || resourceWasAutoSelected) {
+            resourceSelect.value = match.resource_id;
+            autoSelectedResourceId = match.resource_id;
+            resourceWasAutoSelected = true;
+        }
+    }
+
+    labSelect.addEventListener('change', function () {
+        filterEquipmentByLab();
+        filterWorkstationsByLab();
+        if (resourceWasAutoSelected && resourceSelect.value !== autoSelectedResourceId) {
+            autoSelectedResourceId = '';
+            resourceWasAutoSelected = false;
+        }
+        if (workstationSelect) {
+            if (!workstationSelect.value && resourceWasAutoSelected && resourceSelect.value === autoSelectedResourceId) {
+                resourceSelect.value = '';
+                autoSelectedResourceId = '';
+                resourceWasAutoSelected = false;
+            } else if (workstationSelect.value) {
+                syncResourceFromWorkstation();
+            }
+        }
+    });
+
+    resourceSelect.addEventListener('change', function () {
+        resourceWasAutoSelected = false;
+        autoSelectedResourceId = '';
+    });
+
+    if (workstationSelect) {
+        workstationSelect.addEventListener('change', syncResourceFromWorkstation);
+    }
+
     filterEquipmentByLab();
+    filterWorkstationsByLab();
+    if (workstationSelect && workstationSelect.value) {
+        const initialWs = allWorkstations.find(function (item) { return item.id === workstationSelect.value; });
+        if (initialWs && initialWs.resource_id && resourceSelect.value === initialWs.resource_id) {
+            autoSelectedResourceId = initialWs.resource_id;
+            resourceWasAutoSelected = true;
+        }
+    }
 });
 </script>
 {% endblock %}

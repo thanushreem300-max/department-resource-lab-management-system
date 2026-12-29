@@ -320,6 +320,7 @@ INSTALLED_APPS = [
     'apps.requests.apps.RequestsConfig',
     'apps.maintenance.apps.MaintenanceConfig',
     'apps.workstations.apps.WorkstationsConfig',
+    'apps.facilities.apps.FacilitiesConfig',
 ]
 
 # Custom User Model (Must be set before initial migrations)

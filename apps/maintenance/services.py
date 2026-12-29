@@ -11,6 +11,7 @@ from apps.inventory.models import Resource
 from apps.maintenance.models import MaintenanceTicket, RepairHistory
 from apps.users.models import User
 from apps.users.permissions import user_can_manage_laboratory
+from apps.workstations.models import Workstation
 
 _STATUS = MaintenanceTicket.MaintenanceStatus
 _SEVERITY = MaintenanceTicket.Severity
@@ -36,6 +37,7 @@ ALLOWED_TICKET_TRANSITIONS = {
         _STATUS.OPEN,
         _STATUS.RESOLVED,
         _STATUS.UNABLE_TO_RESOLVE,
+        _STATUS.SCRAPPED,
     ),
     _STATUS.UNDER_DIAGNOSIS: (
         _STATUS.UNDER_DIAGNOSIS,
@@ -93,13 +95,15 @@ def _authorize_student_reporter(actor):
 
 
 def get_ticket_laboratory(ticket: MaintenanceTicket) -> Laboratory | None:
-    """Return the effective laboratory for a ticket (direct lab, or resource's lab fallback)."""
+    """Return the effective laboratory for a ticket (direct lab, or resource/workstation lab fallback)."""
     if ticket is None:
         return None
     if ticket.laboratory_id is not None:
         return ticket.laboratory
     if ticket.resource_id is not None:
         return ticket.resource.laboratory
+    if getattr(ticket, 'workstation_id', None) is not None:
+        return ticket.workstation.laboratory
     return None
 
 
@@ -136,23 +140,28 @@ def _is_ticket_number_collision(exc: IntegrityError) -> bool:
 def create_maintenance_ticket(
     *,
     actor,
-    laboratory: Laboratory,
+    laboratory: Laboratory | None,
     category: str,
     title: str,
     description: str,
     resource: Resource | None = None,
+    workstation: Workstation | None = None,
     request=None,
 ) -> MaintenanceTicket:
     """
     Atomically create an OPEN maintenance ticket and its DEFECT_LOGGED audit entry.
 
-    Revalidates active laboratory and optional resource/laboratory parity inside the transaction
-    so ticket rows and audit entries remain strictly consistent.
+    Revalidates active laboratory, optional resource/workstation parity, and active
+    workstation state inside the transaction so ticket rows and audit entries stay consistent.
     """
     _authorize_student_reporter(actor)
 
-    if laboratory is None or not getattr(laboratory, 'pk', None):
+    if workstation is None and (laboratory is None or not getattr(laboratory, 'pk', None)):
         raise ValidationError({'laboratory': "A valid laboratory is required."})
+    if laboratory is not None and not getattr(laboratory, 'pk', None):
+        raise ValidationError({'laboratory': "A valid laboratory is required."})
+    if workstation is not None and not getattr(workstation, 'pk', None):
+        raise ValidationError({'workstation': "Selected workstation is invalid."})
 
     clean_title = (title or '').strip()
     clean_description = (description or '').strip()
@@ -172,9 +181,29 @@ def create_maintenance_ticket(
     for attempt in range(1, _MAX_TICKET_NUMBER_RETRIES + 1):
         try:
             with transaction.atomic():
-                fresh_lab = Laboratory.objects.filter(pk=laboratory.pk).first()
+                fresh_workstation = None
+                if workstation is not None:
+                    fresh_workstation = (
+                        Workstation.objects.select_related('laboratory', 'resource')
+                        .filter(pk=workstation.pk)
+                        .first()
+                    )
+                    if fresh_workstation is None:
+                        raise ValidationError({'workstation': "Selected workstation could not be found."})
+                    if fresh_workstation.status == Workstation.OperationalStatus.DECOMMISSIONED:
+                        raise ValidationError({
+                            'workstation': "Cannot report a problem against a decommissioned workstation."
+                        })
+
+                target_lab_pk = laboratory.pk if laboratory is not None else fresh_workstation.laboratory_id
+                fresh_lab = Laboratory.objects.filter(pk=target_lab_pk).first()
                 if fresh_lab is None or not fresh_lab.is_active:
                     raise ValidationError({'laboratory': "Selected laboratory is currently inactive."})
+
+                if fresh_workstation is not None and fresh_workstation.laboratory_id != fresh_lab.pk:
+                    raise ValidationError({
+                        'workstation': "Selected workstation does not belong to the chosen laboratory."
+                    })
 
                 fresh_resource = None
                 if resource is not None:
@@ -187,11 +216,18 @@ def create_maintenance_ticket(
                         raise ValidationError({
                             'resource': "Selected equipment does not belong to the chosen laboratory."
                         })
+                    if fresh_workstation is not None and fresh_resource.pk != fresh_workstation.resource_id:
+                        raise ValidationError({
+                            'resource': "Selected equipment does not match the selected workstation."
+                        })
+                elif fresh_workstation is not None:
+                    fresh_resource = fresh_workstation.resource
 
                 ticket = MaintenanceTicket(
                     laboratory=fresh_lab,
                     category=category,
                     resource=fresh_resource,
+                    workstation=fresh_workstation,
                     reported_by=actor,
                     title=clean_title,
                     description=clean_description,
@@ -200,18 +236,22 @@ def create_maintenance_ticket(
                 ticket.full_clean(exclude=['ticket_number'])
                 ticket.save()
 
+                audit_changes = {
+                    'event': 'maintenance_ticket_created',
+                    'ticket_number': ticket.ticket_number,
+                    'laboratory': fresh_lab.code,
+                    'category': ticket.category,
+                    'status': ticket.status,
+                }
+                if fresh_workstation is not None:
+                    audit_changes['workstation_code'] = fresh_workstation.code
+
                 log_audit_event(
                     actor=actor,
                     action=AuditLog.AuditAction.DEFECT_LOGGED,
                     target=ticket,
                     request=request,
-                    changes={
-                        'event': 'maintenance_ticket_created',
-                        'ticket_number': ticket.ticket_number,
-                        'laboratory': fresh_lab.code,
-                        'category': ticket.category,
-                        'status': ticket.status,
-                    },
+                    changes=audit_changes,
                 )
             return ticket
         except IntegrityError as exc:
@@ -254,7 +294,13 @@ def update_maintenance_ticket_status(
     with transaction.atomic():
         locked = (
             MaintenanceTicket.objects.select_for_update(of=('self',))
-            .select_related('laboratory', 'resource', 'resource__laboratory')
+            .select_related(
+                'laboratory',
+                'resource',
+                'resource__laboratory',
+                'workstation',
+                'workstation__laboratory',
+            )
             .get(pk=ticket.pk)
         )
         _authorize_ticket_manager(actor, locked)
@@ -280,7 +326,7 @@ def update_maintenance_ticket_status(
 
         if (
             status_changed
-            and status in (_STATUS.RESOLVED, _STATUS.UNABLE_TO_RESOLVE)
+            and status in TERMINAL_TICKET_STATUSES
             and not clean_remarks
         ):
             raise ValidationError({
@@ -411,7 +457,13 @@ def record_repair_history(
         with transaction.atomic():
             locked = (
                 MaintenanceTicket.objects.select_for_update(of=('self',))
-                .select_related('laboratory', 'resource', 'resource__laboratory')
+                .select_related(
+                    'laboratory',
+                    'resource',
+                    'resource__laboratory',
+                    'workstation',
+                    'workstation__laboratory',
+                )
                 .filter(pk=ticket.pk)
                 .first()
             )

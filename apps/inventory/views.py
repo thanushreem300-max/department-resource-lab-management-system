@@ -248,12 +248,14 @@ class InventoryCatalogView(LoginRequiredMixin, ListView):
         )
         raw_lab = (self.request.GET.get('laboratory') or '').strip()
         raw_category = (self.request.GET.get('category') or '').strip()
+        raw_availability = (self.request.GET.get('availability') or '').strip().lower()
         status_filter = (self.request.GET.get('status') or '').strip()
         query = (self.request.GET.get('q') or '').strip()
 
         self._selected_lab_uuid = None
         self._invalid_lab_filter = False
         self._selected_category_value = raw_category
+        self._selected_availability = raw_availability if raw_availability in ('all', 'available', 'unavailable') else ''
         self._selected_status = status_filter
         self._search_query = query
         self._invalid_category_filter = False
@@ -277,7 +279,19 @@ class InventoryCatalogView(LoginRequiredMixin, ListView):
                 self._invalid_category_filter = True
                 return queryset.none()
 
-        if status_filter in Resource.ResourceStatus.values:
+        if user.is_student and self._selected_availability == 'available':
+            queryset = queryset.filter(
+                status=Resource.ResourceStatus.AVAILABLE,
+                available_quantity__gt=0,
+                laboratory__is_active=True,
+            )
+        elif user.is_student and self._selected_availability == 'unavailable':
+            queryset = queryset.exclude(
+                status=Resource.ResourceStatus.AVAILABLE,
+                available_quantity__gt=0,
+                laboratory__is_active=True,
+            )
+        elif status_filter in Resource.ResourceStatus.values:
             queryset = queryset.filter(status=status_filter)
             if user.is_student and status_filter == Resource.ResourceStatus.AVAILABLE:
                 queryset = queryset.filter(laboratory__is_active=True, available_quantity__gt=0)
@@ -322,6 +336,7 @@ class InventoryCatalogView(LoginRequiredMixin, ListView):
             'status_choices': Resource.ResourceStatus.choices,
             'selected_laboratory': (self.request.GET.get('laboratory') or '').strip(),
             'selected_category': raw_category,
+            'selected_availability': getattr(self, '_selected_availability', ''),
             'selected_status': status_filter,
             'search_query': query,
             'invalid_laboratory': invalid_lab,
@@ -331,8 +346,13 @@ class InventoryCatalogView(LoginRequiredMixin, ListView):
         })
 
         if user.is_student:
+            selected_availability = getattr(self, '_selected_availability', '')
             is_student_filtered = bool(
-                query or raw_category or status_filter in Resource.ResourceStatus.values or invalid_category
+                query
+                or raw_category
+                or selected_availability in ('all', 'available', 'unavailable')
+                or status_filter in Resource.ResourceStatus.values
+                or invalid_category
             )
             category_summaries = (
                 []

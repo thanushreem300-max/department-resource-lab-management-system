@@ -8,7 +8,7 @@ from django.contrib.auth.forms import (
 from django.core.exceptions import ValidationError
 
 from apps.users.models import User
-from apps.users.services import validate_identity_uniqueness
+from apps.users.services import get_admin_update_errors, validate_identity_uniqueness
 from apps.users.validators import (
     validate_no_control_chars,
     validate_student_email,
@@ -171,6 +171,28 @@ class AdminUserUpdateForm(_UserIdentityValidationMixin, forms.ModelForm):
         return cleaned_data
 
 
+def _reject_privileged_escalation_submission(form) -> None:
+    """Reject forged POST attempts by non-superusers to set superuser/group/permission fields."""
+    if form.actor is None or getattr(form.actor, 'is_superuser', False) or not getattr(form, 'is_bound', False):
+        return
+
+    raw_super = form.data.get('is_superuser')
+    if str(raw_super or '').strip().lower() in ('1', 'true', 'on', 'yes'):
+        raise ValidationError('Only superusers may grant superuser privileges.')
+
+    has_list = hasattr(form.data, 'getlist')
+    groups_val = form.data.getlist('groups') if has_list else form.data.get('groups')
+    perms_val = (
+        form.data.getlist('user_permissions')
+        if has_list
+        else form.data.get('user_permissions')
+    )
+    has_groups = any(str(item).strip() for item in (groups_val if isinstance(groups_val, (list, tuple)) else [groups_val or '']))
+    has_perms = any(str(item).strip() for item in (perms_val if isinstance(perms_val, (list, tuple)) else [perms_val or '']))
+    if has_groups or has_perms:
+        raise ValidationError('Only superusers may assign permission groups or user permissions.')
+
+
 class DRLMSAdminUserCreationForm(_UserIdentityValidationMixin, DjangoAdminUserCreationForm):
     """Django Admin add_form preserving usable_password support with canonical USN/email validation."""
 
@@ -188,9 +210,14 @@ class DRLMSAdminUserCreationForm(_UserIdentityValidationMixin, DjangoAdminUserCr
             'must_change_password',
         )
 
+    def __init__(self, *args, actor=None, **kwargs):
+        self.actor = actor
+        super().__init__(*args, **kwargs)
+
     def clean(self):
         cleaned_data = super().clean()
         self._validate_unique_identities(check_username=True)
+        _reject_privileged_escalation_submission(self)
         return cleaned_data
 
 
@@ -200,7 +227,37 @@ class DRLMSAdminUserChangeForm(_UserIdentityValidationMixin, DjangoUserChangeFor
     class Meta(DjangoUserChangeForm.Meta):
         model = User
 
+    def __init__(self, *args, actor=None, **kwargs):
+        self.actor = actor
+        super().__init__(*args, **kwargs)
+
     def clean(self):
         cleaned_data = super().clean()
         self._validate_unique_identities(check_username=('username' in self.fields))
+        _reject_privileged_escalation_submission(self)
+
+        if (
+            getattr(self, 'instance', None) is not None
+            and not self.instance._state.adding
+            and self.instance.pk is not None
+        ):
+            if self.actor is not None and not getattr(self.actor, 'is_superuser', False):
+                if self.instance.is_superuser or cleaned_data.get('is_superuser', False):
+                    raise ValidationError(
+                        'Only superusers may modify superuser accounts or superuser privileges.'
+                    )
+
+            if 'is_active' not in self.errors and 'role' not in self.errors:
+                next_is_active = cleaned_data.get('is_active', self.instance.is_active)
+                next_role = cleaned_data.get('role', self.instance.role)
+                next_is_superuser = cleaned_data.get('is_superuser', self.instance.is_superuser)
+                errors = get_admin_update_errors(
+                    target_pk=self.instance.pk,
+                    actor=self.actor,
+                    next_is_active=next_is_active,
+                    next_role=next_role,
+                    next_is_superuser=next_is_superuser,
+                )
+                for field_name, msg in errors:
+                    self.add_error(field_name if field_name in self.fields else None, msg)
         return cleaned_data

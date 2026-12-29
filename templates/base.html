@@ -82,6 +82,12 @@
                         </a>
                     {% endif %}
 
+                    {% if user.is_faculty or user.is_lab_incharge %}
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'facilities' %}active{% endif %}" href="{% url 'facilities:requester_dashboard' %}">
+                            <i class="bi bi-building-add me-2"></i>Department Facilities
+                        </a>
+                    {% endif %}
+
                     {% if user.is_lab_incharge or user.is_admin_or_hod or user.is_superuser %}
                         <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'departments' %}{% if request.resolver_match.url_name == 'managed_labs' or request.resolver_match.url_name == 'manage_lab' %}active{% endif %}{% endif %}" href="{% url 'departments:managed_labs' %}">
                             <i class="bi bi-building-gear me-2"></i>{% if user.is_admin_or_hod or user.is_superuser %}All Laboratories{% else %}My Laboratories{% endif %}
@@ -101,6 +107,9 @@
                         </a>
                         <a class="nav-link drlms-nav-link {% if request.resolver_match.url_name == 'department_overview' %}active{% endif %}" href="{% url 'departments:department_overview' %}">
                             <i class="bi bi-diagram-3-fill me-2"></i>Departments &amp; Labs
+                        </a>
+                        <a class="nav-link drlms-nav-link {% if request.resolver_match.namespace == 'facilities' %}active{% endif %}" href="{% url 'facilities:admin_dashboard' %}">
+                            <i class="bi bi-building-check me-2"></i>Department Facilities
                         </a>
                     {% endif %}
 
@@ -204,7 +213,7 @@
 
             <footer class="drlms-footer bg-white border-top py-3 px-3 px-lg-4 text-muted small mt-auto">
                 <div class="{% if user.is_authenticated %}d-flex flex-wrap justify-content-between align-items-center gap-2{% else %}container d-flex flex-wrap justify-content-between align-items-center gap-2{% endif %}">
-                    <span>&copy; 2026 {{ institution_name }} ({{ institution_short }}) &mdash; {{ portal_department.name|default:"Dept. of AIML" }}</span>
+                    <span>&copy; 2026 {{ institution_name }} ({{ institution_short }}) — {{ portal_department.name|default:"Dept. of AIML" }}</span>
                     <span>Department Resource &amp; Lab Management System</span>
                 </div>
             </footer>

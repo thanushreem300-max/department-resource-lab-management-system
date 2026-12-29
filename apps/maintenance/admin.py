@@ -11,7 +11,8 @@ from apps.core.audit import log_audit_event
 from apps.core.models import AuditLog
 from apps.maintenance.models import MaintenanceTicket, RepairHistory
 from apps.maintenance.services import (
-    ALLOWED_TICKET_TRANSITIONS,
+    TERMINAL_TICKET_STATUSES,
+    get_allowed_next_statuses,
     get_ticket_laboratory,
     is_terminal_ticket_status,
 )
@@ -19,7 +20,7 @@ from apps.users.models import User
 
 
 _STATUS = MaintenanceTicket.MaintenanceStatus
-_REMARKS_REQUIRED_STATUSES = (_STATUS.RESOLVED, _STATUS.UNABLE_TO_RESOLVE)
+_REMARKS_REQUIRED_STATUSES = TERMINAL_TICKET_STATUSES
 _READONLY_METADATA_FIELDS = (
     'updated_by',
     'status_updated_at',
@@ -98,13 +99,18 @@ class MaintenanceTicketAdminForm(forms.ModelForm):
         new_status = self.cleaned_data.get('status')
         original_status = self._get_original_status()
         if original_status is None:
+            if new_status == _STATUS.SCRAPPED:
+                raise ValidationError(
+                    "New maintenance tickets cannot be created directly as Scrapped; "
+                    "only In Progress tickets can be marked Scrapped."
+                )
             return new_status
         if is_terminal_ticket_status(original_status) and new_status != original_status:
             raise ValidationError(
                 "Status cannot be changed once a maintenance ticket is in a terminal state "
                 "(Resolved, Unable to Resolve, or Scrapped)."
             )
-        allowed_next = ALLOWED_TICKET_TRANSITIONS.get(original_status, (original_status,))
+        allowed_next = get_allowed_next_statuses(original_status)
         if new_status not in allowed_next:
             raise ValidationError(
                 f"Cannot change ticket status from {_STATUS(original_status).label} "
@@ -116,10 +122,11 @@ class MaintenanceTicketAdminForm(forms.ModelForm):
         cleaned_data = super().clean()
         laboratory = cleaned_data.get('laboratory')
         resource = cleaned_data.get('resource')
-        if laboratory is None and resource is None:
+        workstation = cleaned_data.get('workstation')
+        if laboratory is None and resource is None and workstation is None:
             self.add_error(
                 'laboratory',
-                'Select either a laboratory or an affected equipment item.',
+                'Select a laboratory, affected equipment item, or workstation.',
             )
 
         clean_remarks = (cleaned_data.get('resolution_remarks') or '').strip()
@@ -167,19 +174,22 @@ class MaintenanceTicketAdminForm(forms.ModelForm):
 class RepairHistoryInline(admin.TabularInline):
     model = RepairHistory
     extra = 0
+    can_delete = False
     readonly_fields = ('total_cost',)
 
     def has_view_permission(self, request, obj=None):
         return _is_authorized_admin(request.user)
 
     def has_add_permission(self, request, obj=None):
+        if obj is not None and obj.status == _STATUS.SCRAPPED:
+            return False
         return _is_authorized_admin(request.user)
 
     def has_change_permission(self, request, obj=None):
-        return _is_authorized_admin(request.user)
+        return False
 
     def has_delete_permission(self, request, obj=None):
-        return _is_authorized_admin(request.user)
+        return False
 
 
 @admin.register(MaintenanceTicket)
@@ -190,14 +200,33 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
         'laboratory',
         'category',
         'resource',
+        'workstation',
         'status',
         'reported_by',
         'updated_by',
         'created_at',
     )
     list_filter = ('status', 'category', 'laboratory', 'severity', 'created_at')
-    search_fields = ('ticket_number', 'title', 'resource__name', 'resource__asset_tag', 'laboratory__name')
+    search_fields = (
+        'ticket_number',
+        'title',
+        'resource__name',
+        'resource__asset_tag',
+        'workstation__code',
+        'laboratory__name',
+    )
     inlines = [RepairHistoryInline]
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related(
+            'laboratory',
+            'resource',
+            'resource__laboratory',
+            'workstation',
+            'workstation__laboratory',
+            'reported_by',
+            'updated_by',
+        )
 
     def get_readonly_fields(self, request, obj=None):
         readonly = list(super().get_readonly_fields(request, obj=obj))
@@ -222,19 +251,23 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
             with transaction.atomic():
                 super().save_model(request, obj, form, change)
                 lab = get_ticket_laboratory(obj)
+                creation_changes = {
+                    'event': 'maintenance_ticket_admin_created',
+                    'source': 'django_admin',
+                    'ticket_number': obj.ticket_number,
+                    'laboratory': lab.code if lab else None,
+                    'category': obj.category,
+                    'severity': obj.severity,
+                    'status': obj.status,
+                }
+                if obj.workstation_id:
+                    creation_changes['workstation_code'] = obj.workstation.code
                 log_audit_event(
                     actor=request.user,
                     action=AuditLog.AuditAction.DEFECT_LOGGED,
                     target=obj,
                     request=request,
-                    changes={
-                        'event': 'maintenance_ticket_admin_created',
-                        'source': 'django_admin',
-                        'ticket_number': obj.ticket_number,
-                        'laboratory': lab.code if lab else None,
-                        'category': obj.category,
-                        'status': obj.status,
-                    },
+                    changes=creation_changes,
                 )
             return
 
@@ -376,7 +409,13 @@ class MaintenanceTicketAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
 
     def delete_queryset(self, request, queryset):
         with transaction.atomic():
-            tickets = list(queryset.select_related('laboratory', 'resource__laboratory'))
+            tickets = list(
+                queryset.select_related(
+                    'laboratory',
+                    'resource__laboratory',
+                    'workstation__laboratory',
+                )
+            )
             if not tickets:
                 return
             for ticket in tickets:
@@ -415,65 +454,31 @@ class RepairHistoryAdmin(_AdminOnlyMaintenanceMixin, admin.ModelAdmin):
     list_display = ('ticket', 'repair_type', 'technician_name', 'total_cost', 'completion_date', 'verified_by')
     list_filter = ('repair_type', 'completion_date')
     readonly_fields = ('total_cost',)
+    actions = None
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'ticket':
+            kwargs['queryset'] = MaintenanceTicket.objects.exclude(status=_STATUS.SCRAPPED)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     def save_model(self, request, obj, form, change):
-        if change and not form.changed_data:
+        if change:
             return
         with transaction.atomic():
             super().save_model(request, obj, form, change)
-            if not change:
-                log_audit_event(
-                    actor=request.user,
-                    action=AuditLog.AuditAction.CREATE,
-                    target=obj,
-                    request=request,
-                    changes=_repair_history_audit_changes(
-                        obj,
-                        event='repair_history_admin_created',
-                    ),
-                )
-            else:
-                log_audit_event(
-                    actor=request.user,
-                    action=AuditLog.AuditAction.UPDATE,
-                    target=obj,
-                    request=request,
-                    changes=_repair_history_audit_changes(
-                        obj,
-                        event='repair_history_admin_updated',
-                        changed_fields=sorted(form.changed_data),
-                    ),
-                )
-
-    def delete_model(self, request, obj):
-        with transaction.atomic():
             log_audit_event(
                 actor=request.user,
-                action=AuditLog.AuditAction.DELETE,
+                action=AuditLog.AuditAction.CREATE,
                 target=obj,
                 request=request,
                 changes=_repair_history_audit_changes(
                     obj,
-                    event='repair_history_admin_deleted',
+                    event='repair_history_admin_created',
                 ),
             )
-            super().delete_model(request, obj)
-
-    def delete_queryset(self, request, queryset):
-        with transaction.atomic():
-            repairs = list(queryset.select_related('ticket'))
-            if not repairs:
-                return
-            for repair in repairs:
-                log_audit_event(
-                    actor=request.user,
-                    action=AuditLog.AuditAction.DELETE,
-                    target=repair,
-                    request=request,
-                    changes=_repair_history_audit_changes(
-                        repair,
-                        event='repair_history_admin_deleted',
-                        bulk=True,
-                    ),
-                )
-            RepairHistory.objects.filter(pk__in=[repair.pk for repair in repairs]).delete()

@@ -15,6 +15,8 @@ from apps.core.audit import log_audit_event
 from apps.core.models import AuditLog
 from apps.departments.models import Laboratory
 from apps.inventory.models import Resource
+from apps.maintenance.models import MaintenanceTicket
+from apps.maintenance.services import TERMINAL_TICKET_STATUSES
 from apps.users.models import User
 from apps.users.permissions import RoleRequiredMixin, user_can_manage_laboratory, user_has_role
 from apps.workstations.forms import (
@@ -542,6 +544,41 @@ class WorkstationDetailView(RoleRequiredMixin, DetailView):
 
         is_decommissioned = workstation.status == Workstation.OperationalStatus.DECOMMISSIONED
 
+        can_view_tickets = can_manage
+        if can_view_tickets:
+            ws_tickets_qs = (
+                MaintenanceTicket.objects.filter(workstation=workstation)
+                .select_related(
+                    'laboratory',
+                    'resource',
+                    'workstation',
+                    'workstation__laboratory',
+                    'updated_by',
+                )
+                .order_by('-created_at', '-pk')
+            )
+            if not _is_admin_user(self.request.user):
+                ws_tickets_qs = ws_tickets_qs.filter(
+                    Q(laboratory_id=workstation.laboratory_id)
+                    | Q(laboratory__isnull=True, resource__laboratory_id=workstation.laboratory_id)
+                    | Q(
+                        laboratory__isnull=True,
+                        resource__isnull=True,
+                        workstation__laboratory_id=workstation.laboratory_id,
+                    )
+                )
+            all_ws_tickets = list(ws_tickets_qs)
+            active_ws_tickets = [
+                ticket for ticket in all_ws_tickets if ticket.status not in TERMINAL_TICKET_STATUSES
+            ]
+            historical_ws_tickets = [
+                ticket for ticket in all_ws_tickets if ticket.status in TERMINAL_TICKET_STATUSES
+            ]
+        else:
+            all_ws_tickets = []
+            active_ws_tickets = []
+            historical_ws_tickets = []
+
         context.update({
             'active_resource_workstations_count': active_resource_ws_count,
             'remaining_resource_capacity': max(
@@ -550,6 +587,7 @@ class WorkstationDetailView(RoleRequiredMixin, DetailView):
             ),
             'can_manage_workstation': can_manage,
             'can_verify_workstation': can_manage and not is_decommissioned,
+            'can_view_workstation_tickets': can_view_tickets,
             'is_decommissioned': is_decommissioned,
             'compliance_result': compliance_result,
             'compliance_state_label': ComplianceState(compliance_result.state).label,
@@ -557,6 +595,11 @@ class WorkstationDetailView(RoleRequiredMixin, DetailView):
             'latest_verifier_display': latest_verifier_display,
             'recent_verifications': recent_verifications,
             'recent_audit_logs': recent_audit_logs,
+            'workstation_tickets': all_ws_tickets,
+            'active_workstation_tickets': active_ws_tickets,
+            'historical_workstation_tickets': historical_ws_tickets,
+            'active_tickets_count': len(active_ws_tickets),
+            'historical_tickets_count': len(historical_ws_tickets),
         })
         return context
 

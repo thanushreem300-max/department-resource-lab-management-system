@@ -35,6 +35,7 @@ from apps.maintenance.services import (
 )
 from apps.maintenance.views import _build_ticket_manage_context
 from apps.users.models import User
+from apps.workstations.models import Workstation
 
 
 class LabComplaintAndMaintenanceTests(TestCase):
@@ -910,24 +911,28 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             self.assertEqual(ticket.resolution_remarks, 'Updated closing remarks.')
             self.assertEqual(AuditLog.objects.count(), audit_before + 1)
 
-        # Confirm SCRAPPED is not an allowed destination from any non-terminal status
-        non_terminal_statuses = [
+        # Confirm SCRAPPED is NOT reachable from non-IN_PROGRESS statuses (only IN_PROGRESS -> SCRAPPED)
+        disallowed_for_scrapped = [
             s for s in MaintenanceTicket.MaintenanceStatus.values
-            if s not in TERMINAL_TICKET_STATUSES
+            if s != MaintenanceTicket.MaintenanceStatus.IN_PROGRESS
         ]
-        for non_term_status in non_terminal_statuses:
-            self.assertNotIn(
-                MaintenanceTicket.MaintenanceStatus.SCRAPPED,
-                get_allowed_next_statuses(non_term_status),
-            )
+        for source_status in disallowed_for_scrapped:
+            if source_status != MaintenanceTicket.MaintenanceStatus.SCRAPPED:
+                self.assertNotIn(
+                    MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+                    get_allowed_next_statuses(source_status),
+                )
             ticket = MaintenanceTicket.objects.create(
                 laboratory=self.lab_a,
                 category=MaintenanceTicket.ProblemCategory.OTHER_FACILITIES,
                 reported_by=self.student_one,
-                title=f'No scrap from {non_term_status}',
+                title=f'No scrap from {source_status}',
                 description='Testing SCRAPPED reachability.',
-                status=non_term_status,
+                status=source_status,
+                resolution_remarks='Existing remarks.' if source_status in TERMINAL_TICKET_STATUSES else '',
             )
+            if source_status == MaintenanceTicket.MaintenanceStatus.SCRAPPED:
+                continue
             audit_before = AuditLog.objects.count()
             with self.assertRaises(ValidationError) as ctx:
                 update_maintenance_ticket_status(
@@ -938,8 +943,70 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
                 )
             self.assertIn('status', ctx.exception.message_dict)
             ticket.refresh_from_db()
-            self.assertEqual(ticket.status, non_term_status)
+            self.assertEqual(ticket.status, source_status)
             self.assertEqual(AuditLog.objects.count(), audit_before)
+
+        # IN_PROGRESS -> SCRAPPED IS permitted for assigned LAB_INCHARGE / ADMIN with mandatory remarks
+        self.assertIn(
+            MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+            get_allowed_next_statuses(MaintenanceTicket.MaintenanceStatus.IN_PROGRESS),
+        )
+        in_prog = MaintenanceTicket.objects.create(
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            reported_by=self.student_one,
+            title='In Progress Scrap Target',
+            description='System board failed.',
+            status=MaintenanceTicket.MaintenanceStatus.IN_PROGRESS,
+        )
+        # Blank remarks rejected
+        with self.assertRaises(ValidationError) as blank_scrap_ctx:
+            update_maintenance_ticket_status(
+                ticket=in_prog,
+                actor=self.incharge_a,
+                status=MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+                resolution_remarks='   ',
+            )
+        self.assertIn('resolution_remarks', blank_scrap_ctx.exception.message_dict)
+
+        # Student, Faculty, and cross-lab In-Charge blocked
+        for unauthorized in (self.student_one, self.faculty, self.incharge_b):
+            self.client.force_login(unauthorized)
+            self.assertEqual(
+                self.client.post(
+                    reverse('maintenance:ticket_detail', args=[in_prog.pk]),
+                    {
+                        'status': MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+                        'resolution_remarks': 'Unauthorized scrap.',
+                    },
+                ).status_code,
+                403,
+            )
+            with self.assertRaises(PermissionDenied):
+                update_maintenance_ticket_status(
+                    ticket=in_prog,
+                    actor=unauthorized,
+                    status=MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+                    resolution_remarks='Unauthorized scrap.',
+                )
+
+        # Assigned LAB_INCHARGE performs IN_PROGRESS -> SCRAPPED via HTTP POST
+        self.client.force_login(self.incharge_a)
+        scrap_get = self.client.get(reverse('maintenance:ticket_detail', args=[in_prog.pk]))
+        self.assertContains(scrap_get, MaintenanceTicket.MaintenanceStatus.SCRAPPED.label)
+        scrap_post = self.client.post(
+            reverse('maintenance:ticket_detail', args=[in_prog.pk]),
+            {
+                'status': MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+                'resolution_remarks': 'Motherboard burnt beyond repair.',
+            },
+            follow=True,
+        )
+        self.assertRedirects(scrap_post, reverse('maintenance:ticket_detail', args=[in_prog.pk]))
+        in_prog.refresh_from_db()
+        self.assertEqual(in_prog.status, MaintenanceTicket.MaintenanceStatus.SCRAPPED)
+        self.assertEqual(in_prog.resolution_remarks, 'Motherboard burnt beyond repair.')
+        self.assertNotContains(scrap_post, 'Log Repair Entry')
 
     def test_faculty_reports_fail_closed_without_department_and_scope_to_own_department(self):
         other_dept = Department.objects.create(
@@ -1111,11 +1178,24 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
                 self.assertEqual(resp.status_code, 302, f'Expected 302 for {url}')
                 self.assertIn('/admin/login/', resp['Location'])
 
-        # Non-superuser ADMIN and superuser retain full Admin access
+        # Non-superuser ADMIN and superuser retain ticket Admin access and RepairHistory view/add access;
+        # RepairHistory delete URL stays blocked (403) because RepairHistory is append-only in Admin.
+        allowed_admin_urls = (
+            reverse('admin:maintenance_maintenanceticket_changelist'),
+            reverse('admin:maintenance_maintenanceticket_add'),
+            reverse('admin:maintenance_maintenanceticket_change', args=[ticket_a.pk]),
+            reverse('admin:maintenance_maintenanceticket_delete', args=[ticket_a.pk]),
+            reverse('admin:maintenance_repairhistory_changelist'),
+            reverse('admin:maintenance_repairhistory_add'),
+            reverse('admin:maintenance_repairhistory_change', args=[repair_a.pk]),  # read-only view
+        )
+        blocked_repair_delete_url = reverse('admin:maintenance_repairhistory_delete', args=[repair_a.pk])
         for admin_user in (self.admin, self.superuser):
             self.client.force_login(admin_user)
-            for url in admin_urls:
+            for url in allowed_admin_urls:
                 self.assertEqual(self.client.get(url).status_code, 200, f'Expected 200 for {url}')
+            self.assertEqual(self.client.get(blocked_repair_delete_url).status_code, 403)
+            self.assertEqual(self.client.post(blocked_repair_delete_url, {'post': 'yes'}).status_code, 403)
 
     def test_admin_ticket_validation_metadata_noop_and_audit_lifecycle(self):
         self.client.force_login(self.admin)
@@ -1191,6 +1271,7 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertIsNotNone(create_audit)
         self.assertEqual(create_audit.changes['source'], 'django_admin')
         self.assertEqual(create_audit.changes['event'], 'maintenance_ticket_admin_created')
+        self.assertEqual(create_audit.changes['severity'], MaintenanceTicket.Severity.MEDIUM)
 
         # Metadata fields are readonly on the change page
         change_url = reverse('admin:maintenance_maintenanceticket_change', args=[ticket.pk])
@@ -1506,7 +1587,7 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertEqual(ticket.status, MaintenanceTicket.MaintenanceStatus.IN_PROGRESS)
         self.assertIsNone(ticket.resolved_at)
 
-        # Permitted transition into terminal status: IN_PROGRESS -> RESOLVED
+        # Permitted transition into terminal statuses: IN_PROGRESS -> RESOLVED and IN_PROGRESS -> SCRAPPED
         ok_resolved = self.client.post(
             change_url,
             {
@@ -2273,7 +2354,7 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             laboratory=self.lab_a,
             category=MaintenanceTicket.ProblemCategory.AC,
             title='Repair Audit Ticket',
-            description='Testing RepairHistoryAdmin and inline audits.',
+            description='Testing append-only RepairHistoryAdmin and inline audits.',
         )
         self.client.force_login(self.admin)
         add_url = reverse('admin:maintenance_repairhistory_add')
@@ -2314,8 +2395,23 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertEqual(create_audit.changes['total_cost'], '150.00')
         _assert_safe_payload(create_audit)
 
-        # RepairHistoryAdmin UPDATE (and no-op suppression)
+        # Append-only Admin enforcement: RepairHistoryAdmin rejects change & delete (HTTP 403, no actions)
+        repair_admin = admin.site._registry[RepairHistory]
+        inline = RepairHistoryInline(MaintenanceTicket, admin.site)
+        rf = RequestFactory()
+        admin_req = rf.get('/admin/')
+        admin_req.user = self.admin
+        self.assertFalse(repair_admin.has_change_permission(admin_req))
+        self.assertFalse(repair_admin.has_change_permission(admin_req, repair))
+        self.assertFalse(repair_admin.has_delete_permission(admin_req))
+        self.assertFalse(repair_admin.has_delete_permission(admin_req, repair))
+        self.assertIsNone(repair_admin.actions)
+        self.assertFalse(inline.can_delete)
+        self.assertFalse(inline.has_change_permission(admin_req, ticket))
+        self.assertFalse(inline.has_delete_permission(admin_req, ticket))
+
         change_url = reverse('admin:maintenance_repairhistory_change', args=[repair.pk])
+        del_url = reverse('admin:maintenance_repairhistory_delete', args=[repair.pk])
         base_data = {
             'ticket': str(ticket.pk),
             'action_taken': 'Replaced fuse',
@@ -2329,59 +2425,23 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             'post_repair_condition': 'GOOD',
             'verified_by': str(self.incharge_a.pk),
         }
-        audit_before_noop = AuditLog.objects.count()
-        self.assertEqual(self.client.post(change_url, base_data).status_code, 302)
-        self.assertEqual(AuditLog.objects.count(), audit_before_noop)
-
-        upd_data = {**base_data, 'technician_name': 'Tech B', 'labor_cost': '200.00'}
-        self.assertEqual(self.client.post(change_url, upd_data).status_code, 302)
-        upd_audit = AuditLog.objects.get(
-            target_model='RepairHistory',
-            target_object_id=str(repair.pk),
-            action=AuditLog.AuditAction.UPDATE,
-        )
-        self.assertEqual(upd_audit.changes['total_cost'], '250.00')
-        self.assertIn('technician_name', upd_audit.changes['changed_fields'])
-        _assert_safe_payload(upd_audit)
-
-        # RepairHistoryAdmin single DELETE (exactly 1 audit entry)
-        del_url = reverse('admin:maintenance_repairhistory_delete', args=[repair.pk])
-        self.assertEqual(self.client.post(del_url, {'post': 'yes'}).status_code, 302)
-        self.assertFalse(RepairHistory.objects.filter(pk=repair.pk).exists())
-        del_audits = AuditLog.objects.filter(
-            target_model='RepairHistory',
-            target_object_id=str(repair.pk),
-            action=AuditLog.AuditAction.DELETE,
-        )
-        self.assertEqual(del_audits.count(), 1)
-        _assert_safe_payload(del_audits.first())
-
-        # RepairHistoryAdmin bulk DELETE (1 audit entry per row, bulk=True)
-        r1 = RepairHistory.objects.create(
-            ticket=ticket, action_taken='Bulk 1', repair_type=RepairHistory.RepairType.INTERNAL,
-            technician_name='T1', labor_cost=Decimal('10.00'), parts_cost=Decimal('5.00'),
-            completion_date=timezone.localdate(), verified_by=self.incharge_a,
-        )
-        r2 = RepairHistory.objects.create(
-            ticket=ticket, action_taken='Bulk 2', repair_type=RepairHistory.RepairType.VENDOR,
-            technician_name='T2', labor_cost=Decimal('20.00'), parts_cost=Decimal('10.00'),
-            completion_date=timezone.localdate(), verified_by=self.admin,
-        )
-        bulk_resp = self.client.post(
+        audit_before_ro = AuditLog.objects.count()
+        ro_get = self.client.get(change_url)
+        self.assertEqual(ro_get.status_code, 200)
+        self.assertNotContains(ro_get, 'name="_save"')
+        self.assertEqual(self.client.post(change_url, {**base_data, 'technician_name': 'Mutated'}).status_code, 403)
+        self.assertEqual(self.client.get(del_url).status_code, 403)
+        self.assertEqual(self.client.post(del_url, {'post': 'yes'}).status_code, 403)
+        bulk_del_resp = self.client.post(
             changelist_url,
-            {'action': 'delete_selected', '_selected_action': [str(r1.pk), str(r2.pk)], 'post': 'yes'},
+            {'action': 'delete_selected', '_selected_action': [str(repair.pk)], 'post': 'yes'},
         )
-        self.assertEqual(bulk_resp.status_code, 302)
-        self.assertEqual(RepairHistory.objects.filter(ticket=ticket).count(), 0)
-        bulk_audits = AuditLog.objects.filter(
-            target_model='RepairHistory',
-            target_object_id__in=[str(r1.pk), str(r2.pk)],
-            action=AuditLog.AuditAction.DELETE,
-        )
-        self.assertEqual(bulk_audits.count(), 2)
-        self.assertTrue(all(a.changes.get('bulk') is True for a in bulk_audits))
+        self.assertEqual(bulk_del_resp.status_code, 200)
+        repair.refresh_from_db()
+        self.assertEqual(repair.technician_name, 'Tech A')
+        self.assertEqual(AuditLog.objects.count(), audit_before_ro)
 
-        # RepairHistoryInline CREATE, UPDATE, DELETE via MaintenanceTicket change view
+        # RepairHistoryInline CREATE via MaintenanceTicket change view
         ticket_change_url = reverse('admin:maintenance_maintenanceticket_change', args=[ticket.pk])
         ticket_fields = {
             'ticket_number': ticket.ticket_number,
@@ -2395,20 +2455,22 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         }
         inline_create_data = {
             **ticket_fields,
-            'repair_history-TOTAL_FORMS': '1',
-            'repair_history-INITIAL_FORMS': '0',
+            'repair_history-TOTAL_FORMS': '2',
+            'repair_history-INITIAL_FORMS': '1',
             'repair_history-MIN_NUM_FORMS': '0',
             'repair_history-MAX_NUM_FORMS': '1000',
-            'repair_history-0-action_taken': 'Inline Create',
-            'repair_history-0-parts_replaced': '',
-            'repair_history-0-repair_type': RepairHistory.RepairType.INTERNAL,
-            'repair_history-0-technician_name': 'Inline Tech',
-            'repair_history-0-labor_cost': '75.00',
-            'repair_history-0-parts_cost': '25.00',
-            'repair_history-0-invoice_number': '',
-            'repair_history-0-completion_date': timezone.localdate().isoformat(),
-            'repair_history-0-post_repair_condition': 'GOOD',
-            'repair_history-0-verified_by': str(self.incharge_a.pk),
+            'repair_history-0-id': str(repair.pk),
+            'repair_history-0-ticket': str(ticket.pk),
+            'repair_history-1-action_taken': 'Inline Create',
+            'repair_history-1-parts_replaced': '',
+            'repair_history-1-repair_type': RepairHistory.RepairType.INTERNAL,
+            'repair_history-1-technician_name': 'Inline Tech',
+            'repair_history-1-labor_cost': '75.00',
+            'repair_history-1-parts_cost': '25.00',
+            'repair_history-1-invoice_number': '',
+            'repair_history-1-completion_date': timezone.localdate().isoformat(),
+            'repair_history-1-post_repair_condition': 'GOOD',
+            'repair_history-1-verified_by': str(self.incharge_a.pk),
         }
         self.assertEqual(self.client.post(ticket_change_url, inline_create_data).status_code, 302)
         in_rec = RepairHistory.objects.get(ticket=ticket, action_taken='Inline Create')
@@ -2420,84 +2482,61 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertTrue(in_create_audit.changes.get('inline'))
         _assert_safe_payload(in_create_audit)
 
-        inline_update_data = {
+        # Forged inline update & delete fields are ignored when RepairHistoryInline is append-only
+        audit_before_forged_inline = AuditLog.objects.count()
+        forged_inline = {
             **ticket_fields,
-            'repair_history-TOTAL_FORMS': '1',
-            'repair_history-INITIAL_FORMS': '1',
+            'repair_history-TOTAL_FORMS': '2',
+            'repair_history-INITIAL_FORMS': '2',
             'repair_history-MIN_NUM_FORMS': '0',
             'repair_history-MAX_NUM_FORMS': '1000',
-            'repair_history-0-id': str(in_rec.pk),
+            'repair_history-0-id': str(repair.pk),
             'repair_history-0-ticket': str(ticket.pk),
-            'repair_history-0-action_taken': 'Inline Updated',
-            'repair_history-0-parts_replaced': '',
-            'repair_history-0-repair_type': RepairHistory.RepairType.INTERNAL,
-            'repair_history-0-technician_name': 'Inline Tech',
-            'repair_history-0-labor_cost': '75.00',
-            'repair_history-0-parts_cost': '25.00',
-            'repair_history-0-invoice_number': '',
-            'repair_history-0-completion_date': timezone.localdate().isoformat(),
-            'repair_history-0-post_repair_condition': 'GOOD',
-            'repair_history-0-verified_by': str(self.incharge_a.pk),
-        }
-        self.assertEqual(self.client.post(ticket_change_url, inline_update_data).status_code, 302)
-        in_upd_audit = AuditLog.objects.get(
-            target_model='RepairHistory',
-            target_object_id=str(in_rec.pk),
-            action=AuditLog.AuditAction.UPDATE,
-        )
-        self.assertTrue(in_upd_audit.changes.get('inline'))
-        _assert_safe_payload(in_upd_audit)
-
-        inline_del_data = {
-            **inline_update_data,
+            'repair_history-0-action_taken': 'Forged Mutation',
             'repair_history-0-DELETE': 'on',
+            'repair_history-1-id': str(in_rec.pk),
+            'repair_history-1-ticket': str(ticket.pk),
+            'repair_history-1-DELETE': 'on',
         }
-        self.assertEqual(self.client.post(ticket_change_url, inline_del_data).status_code, 302)
-        self.assertFalse(RepairHistory.objects.filter(pk=in_rec.pk).exists())
-        in_del_audit = AuditLog.objects.get(
-            target_model='RepairHistory',
-            target_object_id=str(in_rec.pk),
-            action=AuditLog.AuditAction.DELETE,
-        )
-        self.assertTrue(in_del_audit.changes.get('inline'))
-        _assert_safe_payload(in_del_audit)
+        self.assertEqual(self.client.post(ticket_change_url, forged_inline).status_code, 302)
+        repair.refresh_from_db()
+        in_rec.refresh_from_db()
+        self.assertEqual(repair.action_taken, 'Replaced fuse')
+        self.assertEqual(in_rec.action_taken, 'Inline Create')
+        self.assertEqual(AuditLog.objects.count(), audit_before_forged_inline)
 
-        # AuditLog failure rolls back RepairHistoryAdmin and RepairHistoryInline mutations
+        # AuditLog failure rolls back RepairHistoryAdmin and RepairHistoryInline creations
         with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
             with self.assertRaises(RuntimeError):
                 self.client.post(add_url, {**base_data, 'action_taken': 'Rollback Add'})
         self.assertFalse(RepairHistory.objects.filter(action_taken='Rollback Add').exists())
 
-        rb_rec = RepairHistory.objects.create(
-            ticket=ticket, action_taken='Original RB', repair_type=RepairHistory.RepairType.INTERNAL,
-            technician_name='Tech', labor_cost=Decimal('10.00'), parts_cost=Decimal('10.00'),
-            completion_date=timezone.localdate(), verified_by=self.incharge_a,
-        )
         with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
             with self.assertRaises(RuntimeError):
                 self.client.post(
-                    reverse('admin:maintenance_repairhistory_change', args=[rb_rec.pk]),
-                    {**base_data, 'action_taken': 'Mutated RB'},
+                    ticket_change_url,
+                    {
+                        **ticket_fields,
+                        'repair_history-TOTAL_FORMS': '3',
+                        'repair_history-INITIAL_FORMS': '2',
+                        'repair_history-MIN_NUM_FORMS': '0',
+                        'repair_history-MAX_NUM_FORMS': '1000',
+                        'repair_history-0-id': str(repair.pk),
+                        'repair_history-0-ticket': str(ticket.pk),
+                        'repair_history-1-id': str(in_rec.pk),
+                        'repair_history-1-ticket': str(ticket.pk),
+                        'repair_history-2-action_taken': 'Inline RB',
+                        'repair_history-2-parts_replaced': '',
+                        'repair_history-2-repair_type': RepairHistory.RepairType.INTERNAL,
+                        'repair_history-2-technician_name': 'Inline Tech',
+                        'repair_history-2-labor_cost': '75.00',
+                        'repair_history-2-parts_cost': '25.00',
+                        'repair_history-2-invoice_number': '',
+                        'repair_history-2-completion_date': timezone.localdate().isoformat(),
+                        'repair_history-2-post_repair_condition': 'GOOD',
+                        'repair_history-2-verified_by': str(self.incharge_a.pk),
+                    },
                 )
-        rb_rec.refresh_from_db()
-        self.assertEqual(rb_rec.action_taken, 'Original RB')
-
-        with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
-            with self.assertRaises(RuntimeError):
-                self.client.post(reverse('admin:maintenance_repairhistory_delete', args=[rb_rec.pk]), {'post': 'yes'})
-        self.assertTrue(RepairHistory.objects.filter(pk=rb_rec.pk).exists())
-
-        with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
-            with self.assertRaises(RuntimeError):
-                self.client.post(
-                    changelist_url,
-                    {'action': 'delete_selected', '_selected_action': [str(rb_rec.pk)], 'post': 'yes'},
-                )
-        self.assertTrue(RepairHistory.objects.filter(pk=rb_rec.pk).exists())
-
-        with patch('apps.maintenance.admin.log_audit_event', side_effect=RuntimeError('audit fail')):
-            with self.assertRaises(RuntimeError):
-                self.client.post(ticket_change_url, {**inline_create_data, 'repair_history-0-action_taken': 'Inline RB'})
         self.assertFalse(RepairHistory.objects.filter(action_taken='Inline RB').exists())
 
     def test_stage_6b2b1_admin_protected_ticket_delete_ux_and_atomicity(self):
@@ -2531,16 +2570,19 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         change_url = reverse('admin:maintenance_maintenanceticket_change', args=[protected_ticket.pk])
         changelist_url = reverse('admin:maintenance_maintenanceticket_changelist')
 
-        # 1. GET delete confirmation displays Django's protected-object warning
+        # 1. GET delete confirmation blocks deletion (permission/protected relation to RepairHistory)
         get_resp = self.client.get(del_url)
         self.assertEqual(get_resp.status_code, 200)
-        self.assertIn('protected', get_resp.content.decode().lower())
+        get_html = get_resp.content.decode().lower()
+        self.assertIn('cannot delete maintenance ticket', get_html)
+        self.assertIn('repair history log', get_html)
+        self.assertNotContains(get_resp, 'name="post"')
 
         # 2. Direct/forged POST deletion is blocked cleanly by Django Admin (HTTP 200 warning), no DELETE audit
         audit_before = AuditLog.objects.filter(action=AuditLog.AuditAction.DELETE).count()
         post_resp = self.client.post(del_url, {'post': 'yes'}, follow=True)
         self.assertEqual(post_resp.status_code, 200)
-        self.assertIn('protected', post_resp.content.decode().lower())
+        self.assertIn('cannot delete maintenance ticket', post_resp.content.decode().lower())
         self.assertTrue(MaintenanceTicket.objects.filter(pk=protected_ticket.pk).exists())
         self.assertTrue(RepairHistory.objects.filter(pk=repair.pk).exists())
         self.assertEqual(AuditLog.objects.filter(action=AuditLog.AuditAction.DELETE).count(), audit_before)
@@ -3497,7 +3539,7 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         )
         detail_url = reverse('maintenance:ticket_detail', args=[ticket.pk])
 
-        # Record a repair and then delete it via Admin to verify deleted-repair audit remains visible
+        # Simulate legacy deleted-repair audit entry alongside repair creation to verify cap & formatting
         repair = record_repair_history(
             ticket=ticket,
             actor=self.incharge_a,
@@ -3508,14 +3550,22 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             labor_cost=Decimal('100.00'),
             parts_cost=Decimal('400.00'),
         )
-        self.client.force_login(self.admin)
-        self.assertEqual(
-            self.client.post(
-                reverse('admin:maintenance_repairhistory_delete', args=[repair.pk]),
-                {'post': 'yes'},
-            ).status_code,
-            302,
+        AuditLog.objects.create(
+            actor=self.admin,
+            action=AuditLog.AuditAction.DELETE,
+            target_model='RepairHistory',
+            target_object_id=str(repair.pk),
+            target_repr=str(repair),
+            changes={
+                'event': 'repair_history_admin_deleted',
+                'source': 'django_admin',
+                'ticket_number': ticket.ticket_number,
+                'repair_type': repair.repair_type,
+                'total_cost': str(repair.total_cost),
+                'completion_date': repair.completion_date.isoformat(),
+            },
         )
+        repair.delete()
         self.assertFalse(RepairHistory.objects.filter(pk=repair.pk).exists())
 
         # Create enough audit events to exceed the 20-entry cap (1 create + 2 repair + 22 updates = 25)
@@ -3551,7 +3601,7 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         self.assertNotContains(resp, self.student_one.university_id)
         self.assertNotContains(resp, self.student_one.email)
 
-        # Verify deleted repair audit entry appears when under cap on a fresh ticket
+        # Verify historical deleted repair audit entry appears when under cap on a fresh ticket
         t2 = create_maintenance_ticket(
             actor=self.student_one,
             laboratory=self.lab_a,
@@ -3569,11 +3619,22 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             labor_cost=Decimal('150.00'),
             parts_cost=Decimal('0.00'),
         )
-        self.client.force_login(self.admin)
-        self.client.post(
-            reverse('admin:maintenance_repairhistory_delete', args=[r2.pk]),
-            {'post': 'yes'},
+        AuditLog.objects.create(
+            actor=self.admin,
+            action=AuditLog.AuditAction.DELETE,
+            target_model='RepairHistory',
+            target_object_id=str(r2.pk),
+            target_repr=str(r2),
+            changes={
+                'event': 'repair_history_admin_deleted',
+                'source': 'django_admin',
+                'ticket_number': t2.ticket_number,
+                'repair_type': r2.repair_type,
+                'total_cost': str(r2.total_cost),
+                'completion_date': r2.completion_date.isoformat(),
+            },
         )
+        r2.delete()
         self.client.force_login(self.incharge_a)
         r2_resp = self.client.get(reverse('maintenance:ticket_detail', args=[t2.pk]))
         self.assertContains(r2_resp, 'Repair deleted via Django Admin')
@@ -4114,7 +4175,7 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         fac_hit = self.client.get(reverse('maintenance:faculty_reports'), {'q': self.lab_a.name})
         self.assertIn(mismatched.pk, {t.pk for t in fac_hit.context['complaints']})
 
-        # E. ticket_number editable on Admin add, read-only on Admin edit, preserving deleted repair audit
+        # E. ticket_number editable on Admin add, read-only on Admin edit, preserving repair audit & append-only inline
         self.client.force_login(self.admin)
         add_get = self.client.get(reverse('admin:maintenance_maintenanceticket_add'))
         self.assertEqual(add_get.status_code, 200)
@@ -4123,20 +4184,29 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
         deleted_repair = record_repair_history(
             ticket=ticket_a,
             actor=self.incharge_a,
-            action_taken='Soon Deleted Repair',
+            action_taken='Legacy Deleted Repair',
             repair_type=RepairHistory.RepairType.INTERNAL,
             technician_name='Tech D',
             completion_date=timezone.localdate(),
             labor_cost=Decimal('75.00'),
             parts_cost=Decimal('25.00'),
         )
-        self.assertEqual(
-            self.client.post(
-                reverse('admin:maintenance_repairhistory_delete', args=[deleted_repair.pk]),
-                {'post': 'yes'},
-            ).status_code,
-            302,
+        AuditLog.objects.create(
+            actor=self.admin,
+            action=AuditLog.AuditAction.DELETE,
+            target_model='RepairHistory',
+            target_object_id=str(deleted_repair.pk),
+            target_repr=str(deleted_repair),
+            changes={
+                'event': 'repair_history_admin_deleted',
+                'source': 'django_admin',
+                'ticket_number': ticket_a.ticket_number,
+                'repair_type': deleted_repair.repair_type,
+                'total_cost': str(deleted_repair.total_cost),
+                'completion_date': deleted_repair.completion_date.isoformat(),
+            },
         )
+        deleted_repair.delete()
 
         change_url = reverse('admin:maintenance_maintenanceticket_change', args=[ticket_a.pk])
         change_get = self.client.get(change_url)
@@ -4163,16 +4233,6 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
                 'repair_history-MAX_NUM_FORMS': '1000',
                 'repair_history-0-id': str(max_rec.pk),
                 'repair_history-0-ticket': str(ticket_a.pk),
-                'repair_history-0-action_taken': max_rec.action_taken,
-                'repair_history-0-parts_replaced': '',
-                'repair_history-0-repair_type': max_rec.repair_type,
-                'repair_history-0-technician_name': max_rec.technician_name,
-                'repair_history-0-labor_cost': str(max_rec.labor_cost),
-                'repair_history-0-parts_cost': str(max_rec.parts_cost),
-                'repair_history-0-invoice_number': '',
-                'repair_history-0-completion_date': max_rec.completion_date.isoformat(),
-                'repair_history-0-post_repair_condition': max_rec.post_repair_condition,
-                'repair_history-0-verified_by': str(max_rec.verified_by_id),
             },
         )
         self.assertEqual(forged_edit.status_code, 302)
@@ -4213,3 +4273,958 @@ class MaintenanceReliabilityAndServiceTests(TestCase):
             self.assertNotIn('Repair History', rendered)
             self.assertNotIn('Recent Audit History', rendered)
             self.assertNotIn('Save Update', rendered)
+
+    def test_batch_a_workstation_integration_scrapped_policy_and_privacy(self):
+        desktop_a = Resource.objects.get(asset_tag='BIT-AIML-721A-01')
+        desktop_b = Resource.objects.get(asset_tag='BIT-AIML-721B-01')
+        decomm_res_a = Resource.objects.create(
+            asset_tag='BIT-AIML-721A-DEC',
+            name='Retired Batch PC',
+            category=desktop_a.category,
+            laboratory=self.lab_a,
+            quantity=1,
+            available_quantity=0,
+            status=Resource.ResourceStatus.DECOMMISSIONED,
+            condition=Resource.Condition.DAMAGED,
+            storage_location='Scrap Store',
+        )
+
+        ws_a1 = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=desktop_a,
+            code='WS-721A-01',
+            hostname='ws721a-01.secret.local',
+            ip_address='10.72.1.101',
+            seat_location='Row 1 Seat 1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        ws_a_decomm = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=desktop_a,
+            code='WS-721A-99',
+            hostname='ws721a-99.secret.local',
+            ip_address='10.72.1.199',
+            seat_location='Row 9 Seat 9',
+            status=Workstation.OperationalStatus.DECOMMISSIONED,
+        )
+        ws_b1 = Workstation.objects.create(
+            laboratory=self.lab_b,
+            resource=desktop_b,
+            code='WS-721B-01',
+            hostname='ws721b-01.secret.local',
+            ip_address='10.72.2.101',
+            seat_location='Row 1 Seat 1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+
+        # 1. Model clean() and service validation: parity, derivation, and decommissioned rejection
+        derived_ticket = MaintenanceTicket(
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            workstation=ws_a1,
+            reported_by=self.student_one,
+            title='Derived lab and resource',
+            description='System slow.',
+        )
+        derived_ticket.full_clean(exclude=['ticket_number'])
+        self.assertEqual(derived_ticket.laboratory_id, self.lab_a.pk)
+        self.assertEqual(derived_ticket.resource_id, desktop_a.pk)
+
+        svc_derived = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=None,
+            workstation=ws_a1,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            title='Service Derived WS Ticket',
+            description='Boot failure.',
+        )
+        self.assertEqual(svc_derived.laboratory_id, self.lab_a.pk)
+        self.assertEqual(svc_derived.resource_id, desktop_a.pk)
+        self.assertEqual(svc_derived.workstation_id, ws_a1.pk)
+
+        # Mismatched lab or mismatched resource rejected in clean() and create_maintenance_ticket()
+        for kwargs, err_key in (
+            ({'laboratory': self.lab_b, 'workstation': ws_a1}, 'workstation'),
+            ({'laboratory': self.lab_a, 'resource': self.res_a, 'workstation': ws_a1}, 'resource'),
+            ({'laboratory': self.lab_a, 'workstation': ws_a_decomm}, 'workstation'),
+        ):
+            bad_model = MaintenanceTicket(
+                category=MaintenanceTicket.ProblemCategory.DESKTOP,
+                reported_by=self.student_one,
+                title='Invalid WS link',
+                description='Should fail clean.',
+                **kwargs,
+            )
+            with self.assertRaises(ValidationError) as m_ctx:
+                bad_model.full_clean(exclude=['ticket_number'])
+            self.assertIn(err_key, m_ctx.exception.message_dict)
+
+            with self.assertRaises(ValidationError) as s_ctx:
+                create_maintenance_ticket(
+                    actor=self.student_one,
+                    category=MaintenanceTicket.ProblemCategory.DESKTOP,
+                    title='Invalid service WS link',
+                    description='Should fail service.',
+                    **kwargs,
+                )
+            self.assertIn(err_key, s_ctx.exception.message_dict)
+
+        # Workstation FK uses on_delete=PROTECT
+        with self.assertRaises(ProtectedError):
+            ws_a1.delete()
+
+        # Shared transition table is consistent between portal form choices, service, and Admin form
+        for status_val in MaintenanceTicket.MaintenanceStatus.values:
+            portal_form = ComplaintStatusUpdateForm(current_status=status_val)
+            portal_choices = [choice[0] for choice in portal_form.fields['status'].choices]
+            self.assertEqual(tuple(portal_choices), get_allowed_next_statuses(status_val))
+
+        # Historical ticket already linked to a workstation stays editable & manageable after ws becomes DECOMMISSIONED
+        ws_temp = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=desktop_a,
+            code='WS-721A-50',
+            seat_location='Row 5',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        hist_ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            workstation=ws_temp,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            title='Retiring Workstation Ticket',
+            description='Failing NIC.',
+        )
+        ws_temp.status = Workstation.OperationalStatus.DECOMMISSIONED
+        ws_temp.save()
+        hist_ticket.resolution_remarks = 'Workstation later retired.'
+        hist_ticket.full_clean()
+        update_maintenance_ticket_status(
+            ticket=hist_ticket,
+            actor=self.incharge_a,
+            status=MaintenanceTicket.MaintenanceStatus.IN_PROGRESS,
+            resolution_remarks='Inspecting historical ticket after decommissioning.',
+        )
+        self.client.force_login(self.admin)
+        hist_admin_resp = self.client.post(
+            reverse('admin:maintenance_maintenanceticket_change', args=[hist_ticket.pk]),
+            {
+                'ticket_number': hist_ticket.ticket_number,
+                'laboratory': str(self.lab_a.pk),
+                'category': hist_ticket.category,
+                'resource': str(desktop_a.pk),
+                'workstation': str(ws_temp.pk),
+                'title': hist_ticket.title,
+                'description': hist_ticket.description,
+                'severity': hist_ticket.severity,
+                'status': MaintenanceTicket.MaintenanceStatus.RESOLVED,
+                'resolution_remarks': 'Closed after workstation decommissioned.',
+                **self._admin_inline_mgmt_fields(),
+            },
+        )
+        self.assertEqual(hist_admin_resp.status_code, 302)
+        hist_ticket.refresh_from_db()
+        self.assertEqual(hist_ticket.status, MaintenanceTicket.MaintenanceStatus.RESOLVED)
+        self.assertEqual(hist_ticket.workstation_id, ws_temp.pk)
+
+        # 2. Student form: DECOMMISSIONED resource & workstation excluded, preselect works, privacy enforced
+        report_url = reverse('maintenance:report_problem')
+        self.client.force_login(self.student_one)
+
+        report_get = self.client.get(report_url)
+        self.assertEqual(report_get.status_code, 200)
+        self.assertContains(report_get, ws_a1.code)
+        self.assertContains(report_get, 'Row 1 Seat 1')
+        self.assertContains(report_get, 'syncResourceFromWorkstation')
+        self.assertContains(report_get, 'resourceWasAutoSelected')
+        self.assertNotContains(report_get, ws_a_decomm.code)
+        self.assertNotContains(report_get, decomm_res_a.name)
+        for secret in (
+            ws_a1.hostname,
+            str(ws_a1.ip_address),
+            desktop_a.asset_tag,
+            decomm_res_a.asset_tag,
+        ):
+            self.assertNotContains(report_get, secret)
+
+        # Preselect ?workstation=<uuid> populates active ws_a1, lab, resource; decommissioned ignored
+        pre_resp = self.client.get(f'{report_url}?workstation={ws_a1.pk}')
+        self.assertEqual(pre_resp.status_code, 200)
+        self.assertEqual(pre_resp.context['form'].initial.get('workstation'), ws_a1)
+        self.assertEqual(pre_resp.context['form'].initial.get('laboratory'), self.lab_a)
+        self.assertEqual(pre_resp.context['form'].initial.get('resource'), desktop_a)
+
+        decomm_pre = self.client.get(f'{report_url}?workstation={ws_a_decomm.pk}')
+        self.assertIsNone(decomm_pre.context['form'].initial.get('workstation'))
+
+        # Tampered POST with DECOMMISSIONED resource or workstation or cross-lab workstation rejected
+        for bad_post in (
+            {
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.DESKTOP,
+                'resource': str(decomm_res_a.pk),
+                'title': 'Decommissioned Resource POST',
+                'description': 'Blocked.',
+            },
+            {
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.DESKTOP,
+                'workstation': str(ws_a_decomm.pk),
+                'title': 'Decommissioned WS POST',
+                'description': 'Blocked.',
+            },
+            {
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.DESKTOP,
+                'workstation': str(ws_b1.pk),
+                'title': 'Cross-lab WS POST',
+                'description': 'Blocked.',
+            },
+        ):
+            bad_r = self.client.post(report_url, bad_post)
+            self.assertEqual(bad_r.status_code, 200)
+            self.assertTrue(bad_r.context['form'].errors)
+
+        # Manual mismatched resource vs workstation rejected server-side too
+        mismatched_res_ws = self.client.post(
+            report_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.DESKTOP,
+                'resource': str(self.res_a.pk),
+                'workstation': str(ws_a1.pk),
+                'title': 'Mismatched manual resource + WS',
+                'description': 'Blocked server-side.',
+            },
+        )
+        self.assertEqual(mismatched_res_ws.status_code, 200)
+        self.assertIn('resource', mismatched_res_ws.context['form'].errors)
+
+        # Student valid submission with workstation (and omitted resource -> derived server-side)
+        ok_ws_post = self.client.post(
+            report_url,
+            {
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.KEYBOARD_MOUSE,
+                'workstation': str(ws_a1.pk),
+                'title': 'Keyboard spacebar stuck on WS-721A-01',
+                'description': 'Left shift and spacebar sticky.',
+            },
+            follow=True,
+        )
+        self.assertRedirects(ok_ws_post, reverse('maintenance:student_list'))
+        created_ws_ticket = MaintenanceTicket.objects.get(title='Keyboard spacebar stuck on WS-721A-01')
+        self.assertEqual(created_ws_ticket.workstation_id, ws_a1.pk)
+        self.assertEqual(created_ws_ticket.resource_id, desktop_a.pk)
+
+        stu_detail = self.client.get(reverse('maintenance:student_detail', args=[created_ws_ticket.pk]))
+        self.assertEqual(stu_detail.status_code, 200)
+        self.assertContains(stu_detail, ws_a1.code)
+        self.assertContains(stu_detail, 'Row 1 Seat 1')
+        self.assertNotContains(stu_detail, ws_a1.hostname)
+        self.assertNotContains(stu_detail, str(ws_a1.ip_address))
+        self.assertNotContains(stu_detail, desktop_a.asset_tag)
+        self.assertNotContains(stu_detail, reverse('workstations:workstation_detail', args=[ws_a1.pk]))
+
+        # 3. Manager ticket_detail and WorkstationDetailView cross-linking, scoping, and Faculty privacy
+        resolved_ws_ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            workstation=ws_a1,
+            category=MaintenanceTicket.ProblemCategory.INSTALLED_SOFTWARE,
+            title='CUDA driver outdated',
+            description='Needs update.',
+        )
+        update_maintenance_ticket_status(
+            ticket=resolved_ws_ticket,
+            actor=self.incharge_a,
+            status=MaintenanceTicket.MaintenanceStatus.RESOLVED,
+            resolution_remarks='Updated NVIDIA driver.',
+        )
+
+        # Assigned LAB_INCHARGE and ADMIN see workstation link on ticket_detail & Manage links on workstation_detail
+        ws_detail_url = reverse('workstations:workstation_detail', args=[ws_a1.pk])
+        for mgr in (self.incharge_a, self.admin):
+            self.client.force_login(mgr)
+            t_det = self.client.get(reverse('maintenance:ticket_detail', args=[created_ws_ticket.pk]))
+            self.assertEqual(t_det.status_code, 200)
+            self.assertContains(t_det, ws_detail_url)
+            self.assertContains(t_det, ws_a1.code)
+
+            ws_det = self.client.get(ws_detail_url)
+            self.assertEqual(ws_det.status_code, 200)
+            self.assertContains(ws_det, created_ws_ticket.ticket_number)
+            self.assertContains(ws_det, resolved_ws_ticket.ticket_number)
+            self.assertEqual(ws_det.context['active_tickets_count'], 2)
+            self.assertEqual(ws_det.context['historical_tickets_count'], 1)
+            self.assertContains(ws_det, reverse('maintenance:ticket_detail', args=[created_ws_ticket.pk]))
+
+        # Cross-lab In-Charge gets 404 on scoped workstation detail and 403 on ticket detail
+        self.client.force_login(self.incharge_b)
+        self.assertEqual(self.client.get(ws_detail_url).status_code, 404)
+        self.assertEqual(
+            self.client.get(reverse('maintenance:ticket_detail', args=[created_ws_ticket.pk])).status_code,
+            403,
+        )
+
+        # Same-department Faculty receives NO linked-ticket information on workstation_detail
+        self.client.force_login(self.faculty)
+        fac_ws_det = self.client.get(ws_detail_url)
+        self.assertEqual(fac_ws_det.status_code, 200)
+        self.assertFalse(fac_ws_det.context['can_view_workstation_tickets'])
+        self.assertEqual(fac_ws_det.context['workstation_tickets'], [])
+        self.assertEqual(fac_ws_det.context['active_tickets_count'], 0)
+        self.assertEqual(fac_ws_det.context['historical_tickets_count'], 0)
+        self.assertNotContains(fac_ws_det, created_ws_ticket.ticket_number)
+        self.assertNotContains(fac_ws_det, resolved_ws_ticket.ticket_number)
+        self.assertNotContains(fac_ws_det, 'Maintenance Tickets')
+        self.assertNotContains(fac_ws_det, reverse('maintenance:ticket_detail', args=[created_ws_ticket.pk]))
+        self.assertNotContains(fac_ws_det, self.student_one.university_id)
+        self.assertNotContains(fac_ws_det, self.student_one.email)
+
+        # Assigned manager & Admin see workstation tickets WITHOUT exposing student reporter USN/email
+        for mgr in (self.incharge_a, self.admin):
+            self.client.force_login(mgr)
+            mgr_ws_det = self.client.get(ws_detail_url)
+            self.assertTrue(mgr_ws_det.context['can_view_workstation_tickets'])
+            self.assertNotContains(mgr_ws_det, self.student_one.university_id)
+            self.assertNotContains(mgr_ws_det, self.student_one.email)
+
+        # Student receives 403 on workstation_detail
+        self.client.force_login(self.student_one)
+        self.assertEqual(self.client.get(ws_detail_url).status_code, 403)
+
+        # Creating/updating/scrapping tickets does NOT automatically mutate Workstation.status
+        ws_a1.refresh_from_db()
+        self.assertEqual(ws_a1.status, Workstation.OperationalStatus.OPERATIONAL)
+
+        # 4. IN_PROGRESS -> SCRAPPED in Django Admin and subsequent RepairHistory block
+        self.client.force_login(self.admin)
+        admin_ticket = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=self.lab_a,
+            workstation=ws_a1,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            title='Admin Scrap Transition Check',
+            description='Motherboard dead.',
+        )
+        update_maintenance_ticket_status(
+            ticket=admin_ticket,
+            actor=self.admin,
+            status=MaintenanceTicket.MaintenanceStatus.IN_PROGRESS,
+            resolution_remarks='Inspecting board.',
+        )
+        admin_change_url = reverse('admin:maintenance_maintenanceticket_change', args=[admin_ticket.pk])
+        # Admin IN_PROGRESS -> SCRAPPED without remarks fails
+        admin_blank_scrap = self.client.post(
+            admin_change_url,
+            {
+                'ticket_number': admin_ticket.ticket_number,
+                'laboratory': str(self.lab_a.pk),
+                'category': admin_ticket.category,
+                'resource': str(desktop_a.pk),
+                'workstation': str(ws_a1.pk),
+                'title': admin_ticket.title,
+                'description': admin_ticket.description,
+                'severity': admin_ticket.severity,
+                'status': MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+                'resolution_remarks': '   ',
+                **self._admin_inline_mgmt_fields(),
+            },
+        )
+        self.assertEqual(admin_blank_scrap.status_code, 200)
+        self.assertIn('resolution_remarks', admin_blank_scrap.context['adminform'].form.errors)
+
+        admin_ok_scrap = self.client.post(
+            admin_change_url,
+            {
+                'ticket_number': admin_ticket.ticket_number,
+                'laboratory': str(self.lab_a.pk),
+                'category': admin_ticket.category,
+                'resource': str(desktop_a.pk),
+                'workstation': str(ws_a1.pk),
+                'title': admin_ticket.title,
+                'description': admin_ticket.description,
+                'severity': admin_ticket.severity,
+                'status': MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+                'resolution_remarks': 'Confirmed burnt motherboard.',
+                **self._admin_inline_mgmt_fields(),
+            },
+        )
+        self.assertEqual(admin_ok_scrap.status_code, 302)
+        admin_ticket.refresh_from_db()
+        self.assertEqual(admin_ticket.status, MaintenanceTicket.MaintenanceStatus.SCRAPPED)
+        ws_a1.refresh_from_db()
+        self.assertEqual(ws_a1.status, Workstation.OperationalStatus.OPERATIONAL)
+
+        # RepairHistory.clean(), save(), RepairHistoryAdmin, and RepairHistoryInline all block SCRAPPED ticket
+        scrap_repair = RepairHistory(
+            ticket=admin_ticket,
+            action_taken='Blocked repair',
+            repair_type=RepairHistory.RepairType.INTERNAL,
+            technician_name='Tech',
+            completion_date=timezone.localdate(),
+            verified_by=self.admin,
+        )
+        with self.assertRaises(ValidationError) as r_clean_ctx:
+            scrap_repair.full_clean()
+        self.assertIn('ticket', r_clean_ctx.exception.message_dict)
+        with self.assertRaises(ValidationError):
+            scrap_repair.save()
+
+        scrap_admin_repair = self.client.post(
+            reverse('admin:maintenance_repairhistory_add'),
+            {
+                'ticket': str(admin_ticket.pk),
+                'action_taken': 'Admin Blocked Repair',
+                'repair_type': RepairHistory.RepairType.INTERNAL,
+                'technician_name': 'Tech',
+                'labor_cost': '0.00',
+                'parts_cost': '0.00',
+                'completion_date': timezone.localdate().isoformat(),
+                'post_repair_condition': 'GOOD',
+                'verified_by': str(self.admin.pk),
+            },
+        )
+        self.assertEqual(scrap_admin_repair.status_code, 200)
+        self.assertIn('ticket', scrap_admin_repair.context['adminform'].form.errors)
+
+        inline = RepairHistoryInline(MaintenanceTicket, admin.site)
+        rf = RequestFactory()
+        admin_req = rf.get('/admin/')
+        admin_req.user = self.admin
+        self.assertFalse(inline.has_add_permission(admin_req, admin_ticket))
+
+        # Admin cannot create a brand-new ticket directly in SCRAPPED state even with remarks
+        direct_scrap_create = self.client.post(
+            reverse('admin:maintenance_maintenanceticket_add'),
+            {
+                'ticket_number': 'MNT-DIR-SCRAP',
+                'laboratory': str(self.lab_a.pk),
+                'category': MaintenanceTicket.ProblemCategory.DESKTOP,
+                'title': 'Direct Admin Scrap',
+                'description': 'Should fail status validation.',
+                'severity': MaintenanceTicket.Severity.HIGH,
+                'status': MaintenanceTicket.MaintenanceStatus.SCRAPPED,
+                'resolution_remarks': 'Attempted direct scrap on create.',
+                **self._admin_inline_mgmt_fields(),
+            },
+        )
+        self.assertEqual(direct_scrap_create.status_code, 200)
+        self.assertIn('status', direct_scrap_create.context['adminform'].form.errors)
+
+        # Single composite index (workstation, status) without redundant single-column FK index
+        ws_field = MaintenanceTicket._meta.get_field('workstation')
+        self.assertFalse(ws_field.db_index)
+        self.assertTrue(
+            any(
+                tuple(idx.fields) == ('workstation', 'status') and idx.name == 'idx_mnt_ws_status'
+                for idx in MaintenanceTicket._meta.indexes
+            )
+        )
+
+    def test_batch_a_workstation_only_ticket_faculty_and_detail_visibility(self):
+        desktop_a = Resource.objects.get(asset_tag='BIT-AIML-721A-01')
+        ws_a1 = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=desktop_a,
+            code='WS-ONLY-01',
+            seat_location='Row 2 Seat 4',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        # Supported creation paths with laboratory=None and resource=None derive & populate both from workstation:
+        # 1) Service layer
+        svc_ws_only = create_maintenance_ticket(
+            actor=self.student_one,
+            laboratory=None,
+            resource=None,
+            workstation=ws_a1,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            title='Service workstation-only ticket',
+            description='Created with laboratory and resource unset.',
+        )
+        self.assertEqual(svc_ws_only.laboratory_id, self.lab_a.pk)
+        self.assertEqual(svc_ws_only.resource_id, desktop_a.pk)
+
+        # 2) Direct ORM create()
+        orm_ws_only = MaintenanceTicket.objects.create(
+            workstation=ws_a1,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            reported_by=self.student_one,
+            title='ORM workstation-only ticket',
+            description='Direct ORM create with laboratory and resource unset.',
+            severity=MaintenanceTicket.Severity.HIGH,
+        )
+        self.assertEqual(orm_ws_only.laboratory_id, self.lab_a.pk)
+        self.assertEqual(orm_ws_only.resource_id, desktop_a.pk)
+
+        # 3) Django Admin add form leaving laboratory & resource blank
+        self.client.force_login(self.admin)
+        admin_ws_add = self.client.post(
+            reverse('admin:maintenance_maintenanceticket_add'),
+            {
+                'ticket_number': 'MNT-ADM-WS-ONLY',
+                'category': MaintenanceTicket.ProblemCategory.DESKTOP,
+                'workstation': str(ws_a1.pk),
+                'title': 'Admin workstation-only ticket',
+                'description': 'Created in Admin with only workstation selected.',
+                'severity': MaintenanceTicket.Severity.MEDIUM,
+                'status': MaintenanceTicket.MaintenanceStatus.OPEN,
+                'resolution_remarks': '',
+                **self._admin_inline_mgmt_fields(),
+            },
+        )
+        self.assertEqual(admin_ws_add.status_code, 302)
+        adm_ws_only = MaintenanceTicket.objects.get(ticket_number='MNT-ADM-WS-ONLY')
+        self.assertEqual(adm_ws_only.laboratory_id, self.lab_a.pk)
+        self.assertEqual(adm_ws_only.resource_id, desktop_a.pk)
+
+        # Also verify bulk_create row with laboratory=None & resource=desktop_a (allowed by DB check constraint)
+        MaintenanceTicket.objects.bulk_create([
+            MaintenanceTicket(
+                ticket_number='MNT-WS-ONLY-01',
+                laboratory=None,
+                resource=desktop_a,
+                workstation=ws_a1,
+                category=MaintenanceTicket.ProblemCategory.DESKTOP,
+                reported_by=self.student_one,
+                title='Workstation-only ticket',
+                description='Bulk row without explicit laboratory.',
+                severity=MaintenanceTicket.Severity.HIGH,
+                status=MaintenanceTicket.MaintenanceStatus.OPEN,
+            )
+        ])
+        ws_only_ticket = MaintenanceTicket.objects.get(ticket_number='MNT-WS-ONLY-01')
+        self.assertIsNone(ws_only_ticket.laboratory_id)
+
+        expected_pks = {svc_ws_only.pk, orm_ws_only.pk, adm_ws_only.pk, ws_only_ticket.pk}
+        expected_numbers = (
+            svc_ws_only.ticket_number,
+            orm_ws_only.ticket_number,
+            'MNT-ADM-WS-ONLY',
+            'MNT-WS-ONLY-01',
+        )
+
+        # Assigned-department faculty sees all 4 tickets in dashboard & faculty reports with lab name
+        self.client.force_login(self.faculty)
+        fac_dash = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(fac_dash.status_code, 200)
+        fac_dash_pks = {t.pk for t in fac_dash.context['relevant_complaints']}
+        self.assertTrue(expected_pks.issubset(fac_dash_pks))
+        for t_num in expected_numbers:
+            self.assertContains(fac_dash, t_num)
+        self.assertContains(fac_dash, self.lab_a.name)
+
+        fac_reports = self.client.get(reverse('maintenance:faculty_reports'))
+        self.assertEqual(fac_reports.status_code, 200)
+        fac_rep_pks = {t.pk for t in fac_reports.context['complaints']}
+        self.assertTrue(expected_pks.issubset(fac_rep_pks))
+        for t_num in expected_numbers:
+            self.assertContains(fac_reports, t_num)
+        fac_search = self.client.get(reverse('maintenance:faculty_reports'), {'q': self.lab_a.name})
+        self.assertTrue(expected_pks.issubset({t.pk for t in fac_search.context['complaints']}))
+
+        # Faculty still receives NO linked tickets on WorkstationDetailView
+        fac_ws_det = self.client.get(reverse('workstations:workstation_detail', args=[ws_a1.pk]))
+        self.assertEqual(fac_ws_det.status_code, 200)
+        self.assertFalse(fac_ws_det.context['can_view_workstation_tickets'])
+        for t_num in expected_numbers:
+            self.assertNotContains(fac_ws_det, t_num)
+
+        # Unrelated faculty (another department AND unassigned department) sees zero tickets & 404 on ws_detail
+        other_dept = Department.objects.create(
+            name='Civil Engineering',
+            code='CIV',
+        )
+        unrelated_faculty = User.objects.create_user(
+            username='fac_unrelated',
+            email='fac_unrelated@college.edu',
+            university_id='FAC-CIV-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=other_dept,
+            must_change_password=False,
+        )
+        unassigned_faculty = User.objects.create_user(
+            username='fac_unassigned',
+            email='fac_unassigned@college.edu',
+            university_id='FAC-NONE-02',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            department=None,
+            must_change_password=False,
+        )
+        for outsider in (unrelated_faculty, unassigned_faculty):
+            self.client.force_login(outsider)
+            out_dash = self.client.get(reverse('core:faculty_dashboard'))
+            self.assertEqual(out_dash.status_code, 200)
+            self.assertEqual(list(out_dash.context['relevant_complaints']), [])
+            for t_num in expected_numbers:
+                self.assertNotContains(out_dash, t_num)
+
+            out_rep = self.client.get(reverse('maintenance:faculty_reports'))
+            self.assertEqual(out_rep.status_code, 200)
+            self.assertEqual(list(out_rep.context['complaints']), [])
+            for t_num in expected_numbers:
+                self.assertNotContains(out_rep, t_num)
+
+            self.assertEqual(
+                self.client.get(reverse('workstations:workstation_detail', args=[ws_a1.pk])).status_code,
+                404,
+            )
+
+        # Assigned Lab In-Charge sees all 4 across workstation_detail, list, dashboard & manage
+        self.client.force_login(self.incharge_a)
+        ic_ws_det = self.client.get(reverse('workstations:workstation_detail', args=[ws_a1.pk]))
+        self.assertEqual(ic_ws_det.status_code, 200)
+        self.assertTrue(ic_ws_det.context['can_view_workstation_tickets'])
+        self.assertTrue(expected_pks.issubset({t.pk for t in ic_ws_det.context['workstation_tickets']}))
+        for t_num in expected_numbers:
+            self.assertContains(ic_ws_det, t_num)
+
+        ic_list = self.client.get(
+            reverse('maintenance:ticket_list'),
+            {'laboratory': str(self.lab_a.pk), 'q': self.lab_a.code},
+        )
+        self.assertTrue(expected_pks.issubset({t.pk for t in ic_list.context['tickets']}))
+
+        ic_dash = self.client.get(reverse('core:lab_incharge_dashboard'))
+        for t_num in expected_numbers:
+            self.assertContains(ic_dash, t_num)
+        self.assertContains(ic_dash, self.lab_a.name)
+
+        # Unrelated cross-lab In-Charge cannot see or manage them
+        self.client.force_login(self.incharge_b)
+        other_ic_list = self.client.get(reverse('maintenance:ticket_list'))
+        other_pks = {t.pk for t in other_ic_list.context['tickets']}
+        self.assertTrue(expected_pks.isdisjoint(other_pks))
+        for target_pk in (svc_ws_only.pk, ws_only_ticket.pk):
+            self.assertEqual(
+                self.client.get(reverse('maintenance:ticket_detail', args=[target_pk])).status_code,
+                403,
+            )
+        self.assertEqual(
+            self.client.get(reverse('workstations:workstation_detail', args=[ws_a1.pk])).status_code,
+            404,
+        )
+
+    def test_batch_a_save_update_fields_consistency_and_semantics(self):
+        desktop_a = Resource.objects.get(asset_tag='BIT-AIML-721A-01')
+        desktop_b = Resource.objects.get(asset_tag='BIT-AIML-721B-01')
+        desktop_a_alt = Resource.objects.create(
+            asset_tag='BIT-AIML-721A-ALT-DT',
+            name='Secondary Desktop Group 721A',
+            category=desktop_a.category,
+            laboratory=self.lab_a,
+            quantity=2,
+            available_quantity=2,
+            status=Resource.ResourceStatus.AVAILABLE,
+            condition=Resource.Condition.GOOD,
+            storage_location='Room 721A',
+        )
+
+        ws_a1 = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=desktop_a,
+            code='WS-UF-A1',
+            seat_location='Row 1 Seat 1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        ws_a2 = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=desktop_a,
+            code='WS-UF-A2',
+            seat_location='Row 1 Seat 2',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        ws_a_alt = Workstation.objects.create(
+            laboratory=self.lab_a,
+            resource=desktop_a_alt,
+            code='WS-UF-A-ALT',
+            seat_location='Row 2 Seat 1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+        ws_b1 = Workstation.objects.create(
+            laboratory=self.lab_b,
+            resource=desktop_b,
+            code='WS-UF-B1',
+            seat_location='Row 1 Seat 1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+
+        ticket = MaintenanceTicket.objects.create(
+            workstation=ws_a1,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            reported_by=self.student_one,
+            title='Original Ticket Title',
+            description='Testing update_fields consistency.',
+        )
+        self.assertEqual(ticket.laboratory_id, self.lab_a.pk)
+        self.assertEqual(ticket.resource_id, desktop_a.pk)
+
+        # (a) Workstation-only updates that leave laboratory/resource inconsistent must fail
+        # Cross-lab workstation without updating laboratory/resource
+        ticket.workstation = ws_b1
+        with self.assertRaises(ValidationError):
+            ticket.save(update_fields=['workstation'])
+        ticket.refresh_from_db()
+        self.assertEqual((ticket.workstation_id, ticket.laboratory_id, ticket.resource_id), (ws_a1.pk, self.lab_a.pk, desktop_a.pk))
+
+        # Mutating laboratory/resource in memory without including them in update_fields still fails
+        ticket.workstation = ws_b1
+        ticket.laboratory = self.lab_b
+        ticket.resource = desktop_b
+        with self.assertRaises(ValidationError):
+            ticket.save(update_fields=['workstation'])
+        ticket.refresh_from_db()
+        self.assertEqual((ticket.workstation_id, ticket.laboratory_id, ticket.resource_id), (ws_a1.pk, self.lab_a.pk, desktop_a.pk))
+
+        # Same-lab workstation belonging to a different resource group without updating resource
+        ticket.workstation = ws_a_alt
+        with self.assertRaises(ValidationError):
+            ticket.save(update_fields=['workstation'])
+        ticket.refresh_from_db()
+        self.assertEqual((ticket.workstation_id, ticket.laboratory_id, ticket.resource_id), (ws_a1.pk, self.lab_a.pk, desktop_a.pk))
+
+        # Attname 'workstation_id' in update_fields is also checked
+        ticket.workstation_id = ws_b1.pk
+        with self.assertRaises(ValidationError):
+            ticket.save(update_fields=['workstation_id'])
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.workstation_id, ws_a1.pk)
+
+        # Deferred instance save (.only('id', 'workstation')) enforces the same check
+        deferred_ws = MaintenanceTicket.objects.only('id', 'workstation').get(pk=ticket.pk)
+        deferred_ws.workstation = ws_b1
+        with self.assertRaises(ValidationError):
+            deferred_ws.save()
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.workstation_id, ws_a1.pk)
+
+        # Lab-only ticket cannot assign a workstation via update_fields=['workstation'] while DB resource=None
+        lab_only = MaintenanceTicket.objects.create(
+            laboratory=self.lab_a,
+            category=MaintenanceTicket.ProblemCategory.OTHER_FACILITIES,
+            reported_by=self.student_one,
+            title='Lab Only Ticket',
+            description='No resource initially.',
+        )
+        lab_only.workstation = ws_a1
+        with self.assertRaises(ValidationError):
+            lab_only.save(update_fields=['workstation'])
+        lab_only.refresh_from_db()
+        self.assertIsNone(lab_only.workstation_id)
+        self.assertIsNone(lab_only.resource_id)
+
+        # Resource-only bulk row cannot assign a workstation via update_fields=['workstation'] while DB laboratory=None
+        MaintenanceTicket.objects.bulk_create([
+            MaintenanceTicket(
+                ticket_number='MNT-UF-RES-ONLY',
+                laboratory=None,
+                resource=desktop_a,
+                workstation=None,
+                category=MaintenanceTicket.ProblemCategory.DESKTOP,
+                reported_by=self.student_one,
+                title='Resource Only Bulk Row',
+                description='Bulk row without laboratory.',
+            )
+        ])
+        res_only_bulk = MaintenanceTicket.objects.get(ticket_number='MNT-UF-RES-ONLY')
+        res_only_bulk.workstation = ws_a1
+        with self.assertRaises(ValidationError):
+            res_only_bulk.save(update_fields=['workstation'])
+        res_only_bulk.refresh_from_db()
+        self.assertIsNone(res_only_bulk.workstation_id)
+        self.assertIsNone(res_only_bulk.laboratory_id)
+
+        # (b) Mismatched laboratory/resource via update_fields and full save() must fail
+        for bad_mutate, fields in (
+            (lambda t: setattr(t, 'laboratory', self.lab_b), ['laboratory']),
+            (lambda t: setattr(t, 'laboratory', None), ['laboratory']),
+            (lambda t: setattr(t, 'resource', self.res_a), ['resource']),
+            (lambda t: setattr(t, 'resource', desktop_b), ['resource']),
+            (lambda t: setattr(t, 'resource', None), ['resource']),
+            (
+                lambda t: (
+                    setattr(t, 'workstation', ws_b1),  # dirty in memory, omitted from update_fields
+                    setattr(t, 'laboratory', self.lab_b),
+                    setattr(t, 'resource', desktop_b),
+                ),
+                ['laboratory', 'resource'],
+            ),
+            (
+                lambda t: (
+                    setattr(t, 'workstation', ws_a2),
+                    setattr(t, 'laboratory', self.lab_b),
+                    setattr(t, 'resource', desktop_a),
+                ),
+                ['workstation', 'laboratory', 'resource'],
+            ),
+        ):
+            bad_mutate(ticket)
+            with self.assertRaises(ValidationError):
+                ticket.save(update_fields=fields)
+            ticket.refresh_from_db()
+            self.assertEqual(
+                (ticket.workstation_id, ticket.laboratory_id, ticket.resource_id),
+                (ws_a1.pk, self.lab_a.pk, desktop_a.pk),
+            )
+
+        # Equip-linked ticket without workstation rejects mismatched laboratory/resource
+        equip_ticket = MaintenanceTicket.objects.create(
+            laboratory=self.lab_a,
+            resource=self.res_a,
+            category=MaintenanceTicket.ProblemCategory.PROJECTOR,
+            reported_by=self.student_one,
+            title='Projector Ticket',
+            description='No workstation.',
+        )
+        equip_ticket.laboratory = self.lab_b
+        with self.assertRaises(ValidationError):
+            equip_ticket.save(update_fields=['laboratory'])
+        equip_ticket.refresh_from_db()
+        self.assertEqual((equip_ticket.laboratory_id, equip_ticket.resource_id), (self.lab_a.pk, self.res_a.pk))
+
+        equip_ticket.resource = self.res_b
+        with self.assertRaises(ValidationError):
+            equip_ticket.save(update_fields=['resource'])
+        equip_ticket.refresh_from_db()
+        self.assertEqual((equip_ticket.laboratory_id, equip_ticket.resource_id), (self.lab_a.pk, self.res_a.pk))
+
+        # Dirty in-memory resource does not mask mismatched DB resource on laboratory-only update
+        equip_ticket.resource = self.res_b
+        equip_ticket.laboratory = self.lab_b
+        with self.assertRaises(ValidationError):
+            equip_ticket.save(update_fields=['laboratory'])
+        equip_ticket.refresh_from_db()
+        self.assertEqual((equip_ticket.laboratory_id, equip_ticket.resource_id), (self.lab_a.pk, self.res_a.pk))
+
+        # Clearing both laboratory and resource fails validation and leaves DB CheckConstraint intact
+        equip_ticket.laboratory = None
+        equip_ticket.resource = None
+        with self.assertRaises(ValidationError):
+            equip_ticket.save(update_fields=['laboratory', 'resource'])
+        equip_ticket.refresh_from_db()
+        self.assertEqual((equip_ticket.laboratory_id, equip_ticket.resource_id), (self.lab_a.pk, self.res_a.pk))
+
+        lab_only.laboratory = None
+        with self.assertRaises(ValidationError):
+            lab_only.save(update_fields=['laboratory'])
+        lab_only.refresh_from_db()
+        self.assertEqual(lab_only.laboratory_id, self.lab_a.pk)
+
+        # Full save() without update_fields also rejects mismatched linkage
+        bad_full = MaintenanceTicket(
+            laboratory=self.lab_b,
+            workstation=ws_a1,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            reported_by=self.student_one,
+            title='Bad Full Save',
+            description='Should fail.',
+        )
+        with self.assertRaises(ValidationError):
+            bad_full.save()
+
+        # DB CheckConstraint chk_mnt_lab_or_resource_req remains enforced at database level
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                MaintenanceTicket.objects.bulk_create([
+                    MaintenanceTicket(
+                        ticket_number='MNT-UF-CHK-ORPHAN',
+                        laboratory=None,
+                        resource=None,
+                        workstation=None,
+                        category=MaintenanceTicket.ProblemCategory.OTHER_FACILITIES,
+                        reported_by=self.student_one,
+                        title='Orphan DB Row',
+                        description='Violates chk_mnt_lab_or_resource_req.',
+                    )
+                ])
+
+        # (c) Valid workstation updates and Django update_fields semantics
+        # 1. Same-lab + same-resource workstation swap with update_fields=['workstation'] leaves dirty title/status unsaved
+        ticket.workstation = ws_a2
+        ticket.title = 'Unsaved Dirty Title'
+        ticket.status = MaintenanceTicket.MaintenanceStatus.RESOLVED
+        ticket.save(update_fields=['workstation'])
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.workstation_id, ws_a2.pk)
+        self.assertEqual(ticket.laboratory_id, self.lab_a.pk)
+        self.assertEqual(ticket.resource_id, desktop_a.pk)
+        self.assertEqual(ticket.title, 'Original Ticket Title')
+        self.assertEqual(ticket.status, MaintenanceTicket.MaintenanceStatus.OPEN)
+
+        # 2. Tuple, generator, and attname update_fields work cleanly
+        ticket.workstation = ws_a1
+        ticket.save(update_fields=('workstation',))
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.workstation_id, ws_a1.pk)
+
+        ticket.workstation_id = ws_a2.pk
+        ticket.save(update_fields=(f for f in ['workstation_id']))
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.workstation_id, ws_a2.pk)
+
+        # 3. Valid cross-lab workstation reassignment when all 3 fields are updated together
+        ticket.workstation = ws_b1
+        ticket.laboratory = self.lab_b
+        ticket.resource = desktop_b
+        ticket.title = 'Still Unsaved Title'
+        ticket.save(update_fields=['workstation', 'laboratory', 'resource'])
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.workstation_id, ws_b1.pk)
+        self.assertEqual(ticket.laboratory_id, self.lab_b.pk)
+        self.assertEqual(ticket.resource_id, desktop_b.pk)
+        self.assertEqual(ticket.title, 'Original Ticket Title')
+
+        # 4. Assigning workstation + resource together on lab-only ticket (deriving None resource when included in update_fields)
+        lab_only.workstation = ws_a1
+        lab_only.resource = None
+        lab_only.title = 'Unsaved Lab Only Title'
+        lab_only.save(update_fields=['workstation', 'resource'])
+        lab_only.refresh_from_db()
+        self.assertEqual(lab_only.workstation_id, ws_a1.pk)
+        self.assertEqual(lab_only.laboratory_id, self.lab_a.pk)
+        self.assertEqual(lab_only.resource_id, desktop_a.pk)
+        self.assertEqual(lab_only.title, 'Lab Only Ticket')
+
+        # 5. Clearing workstation=None with update_fields=['workstation'] keeps consistent lab/resource
+        ticket.workstation = None
+        ticket.save(update_fields=['workstation'])
+        ticket.refresh_from_db()
+        self.assertIsNone(ticket.workstation_id)
+        self.assertEqual(ticket.laboratory_id, self.lab_b.pk)
+        self.assertEqual(ticket.resource_id, desktop_b.pk)
+
+        # 6. Empty update_fields=[] is a pure no-op (zero queries, nothing persisted)
+        ticket.title = 'Should Not Save On Empty'
+        ticket.workstation = ws_a1
+        with self.assertNumQueries(0):
+            ticket.save(update_fields=[])
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.title, 'Original Ticket Title')
+        self.assertIsNone(ticket.workstation_id)
+
+        # 7. Unrelated update_fields=['status'] ignores dirty in-memory linkage and works on legacy mismatched bulk rows
+        MaintenanceTicket.objects.bulk_create([
+            MaintenanceTicket(
+                ticket_number='MNT-UF-LEGACY-MIS',
+                laboratory=self.lab_a,
+                resource=self.res_b,
+                workstation=None,
+                category=MaintenanceTicket.ProblemCategory.PROJECTOR,
+                reported_by=self.student_one,
+                title='Legacy Mismatched Row',
+                description='Bulk row.',
+            )
+        ])
+        legacy_mis = MaintenanceTicket.objects.get(ticket_number='MNT-UF-LEGACY-MIS')
+        legacy_mis.status = MaintenanceTicket.MaintenanceStatus.IN_PROGRESS
+        legacy_mis.workstation = ws_b1  # dirty in memory, not in update_fields
+        legacy_mis.save(update_fields=['status'])
+        legacy_mis.refresh_from_db()
+        self.assertEqual(legacy_mis.status, MaintenanceTicket.MaintenanceStatus.IN_PROGRESS)
+        self.assertIsNone(legacy_mis.workstation_id)
+
+        # 8. Invalid field names in update_fields preserve Django ValueError
+        with self.assertRaises(ValueError):
+            ticket.save(update_fields=['workstation', 'nonexistent_field'])

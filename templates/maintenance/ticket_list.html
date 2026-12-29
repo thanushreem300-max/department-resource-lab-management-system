@@ -112,10 +112,17 @@
                                 {{ ticket.laboratory.name }} ({{ ticket.laboratory.room_number }})
                             {% elif ticket.resource %}
                                 {{ ticket.resource.laboratory.name }} ({{ ticket.resource.laboratory.room_number }})
+                            {% elif ticket.workstation %}
+                                {{ ticket.workstation.laboratory.name }} ({{ ticket.workstation.laboratory.room_number }})
                             {% else %}&mdash;{% endif %}
                         </td>
                         <td class="small">{{ ticket.get_category_display }}</td>
-                        <td class="small">{{ ticket.resource.name|default:"General Facility" }}</td>
+                        <td class="small">
+                            {{ ticket.resource.name|default:"General Facility" }}
+                            {% if ticket.workstation %}
+                                <div class="text-muted">WS: {{ ticket.workstation.code }}</div>
+                            {% endif %}
+                        </td>
                         <td>
                             <div class="fw-semibold text-navy small">{{ ticket.title }}</div>
                             <span class="text-muted small">{{ ticket.description|truncatechars:45 }}</span>

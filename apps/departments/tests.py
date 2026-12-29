@@ -4,11 +4,12 @@ import re
 import threading
 from unittest.mock import patch
 
+from django.contrib import admin
 from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError, connections
-from django.test import Client, TestCase, TransactionTestCase
+from django.test import Client, RequestFactory, TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 from psycopg2.extras import DateTimeTZRange
@@ -1575,3 +1576,359 @@ class LabReservationWebIntegrationTests(TestCase):
         csrf_client.force_login(self.incharge_a)
         self.assertEqual(csrf_client.post(approve_url, {}).status_code, 403)
         self.assertEqual(csrf_client.post(reject_url, {}).status_code, 403)
+
+
+class DepartmentAndReservationAdminSecurityTests(TestCase):
+    def setUp(self):
+        self.student = User.objects.create_user(
+            username='deptsec_student',
+            email='deptsec_student@college.edu',
+            university_id='DSEC-STU-01',
+            password='Password123!',
+            role=User.Role.STUDENT,
+            must_change_password=False,
+        )
+        self.faculty = User.objects.create_user(
+            username='deptsec_faculty',
+            email='deptsec_faculty@college.edu',
+            university_id='DSEC-FAC-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            must_change_password=False,
+        )
+        self.hod_faculty = User.objects.create_user(
+            username='deptsec_hod_faculty',
+            email='deptsec_hod_faculty@college.edu',
+            university_id='DSEC-HOD-01',
+            password='Password123!',
+            role=User.Role.FACULTY,
+            must_change_password=False,
+        )
+        self.incharge_multi = User.objects.create_user(
+            username='deptsec_incharge_multi',
+            email='deptsec_incharge_multi@college.edu',
+            university_id='DSEC-LAB-01',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            must_change_password=False,
+        )
+        self.incharge_other = User.objects.create_user(
+            username='deptsec_incharge_other',
+            email='deptsec_incharge_other@college.edu',
+            university_id='DSEC-LAB-02',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            must_change_password=False,
+        )
+        self.unassigned_incharge = User.objects.create_user(
+            username='deptsec_incharge_unassigned',
+            email='deptsec_incharge_unassigned@college.edu',
+            university_id='DSEC-LAB-03',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            must_change_password=False,
+        )
+        self.inactive_incharge = User.objects.create_user(
+            username='deptsec_incharge_inactive',
+            email='deptsec_incharge_inactive@college.edu',
+            university_id='DSEC-LAB-04',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            must_change_password=False,
+        )
+        self.inactive_incharge.is_active = False
+        self.inactive_incharge.save(update_fields=['is_active'])
+
+        self.admin_user = User.objects.create_user(
+            username='deptsec_admin',
+            email='deptsec_admin@college.edu',
+            university_id='DSEC-ADM-01',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            must_change_password=False,
+        )
+        self.inactive_admin = User.objects.create_user(
+            username='deptsec_inactive_admin',
+            email='deptsec_inactive_admin@college.edu',
+            university_id='DSEC-ADM-02',
+            password='Password123!',
+            role=User.Role.ADMIN,
+            must_change_password=False,
+        )
+        self.inactive_admin.is_active = False
+        self.inactive_admin.save(update_fields=['is_active'])
+
+        self.superuser = User.objects.create_superuser(
+            username='deptsec_superuser',
+            email='deptsec_superuser@college.edu',
+            university_id='DSEC-SUP-01',
+            password='Password123!',
+        )
+        self.inactive_superuser = User.objects.create_superuser(
+            username='deptsec_inactive_superuser',
+            email='deptsec_inactive_superuser@college.edu',
+            university_id='DSEC-SUP-02',
+            password='Password123!',
+        )
+        self.inactive_superuser.is_active = False
+        self.inactive_superuser.save(update_fields=['is_active'])
+
+        self.dept = Department.objects.create(
+            name='Security Test Department',
+            code='DSEC',
+            hod=self.hod_faculty,
+        )
+        self.lab_1 = Laboratory.objects.create(
+            department=self.dept,
+            name='Security Lab Alpha',
+            code='DSEC-LAB-101',
+            building='Block A',
+            room_number='101',
+            in_charge=self.incharge_multi,
+        )
+        self.lab_2 = Laboratory.objects.create(
+            department=self.dept,
+            name='Security Lab Beta',
+            code='DSEC-LAB-102',
+            building='Block A',
+            room_number='102',
+            in_charge=self.incharge_multi,
+        )
+        self.lab_3 = Laboratory.objects.create(
+            department=self.dept,
+            name='Security Lab Gamma',
+            code='DSEC-LAB-103',
+            building='Block B',
+            room_number='103',
+            in_charge=self.incharge_other,
+        )
+
+        res_date = timezone.localdate() + datetime.timedelta(days=2)
+        self.res_1 = create_lab_reservation(
+            laboratory=self.lab_1,
+            actor=self.student,
+            title='Alpha Practical Session',
+            purpose='Lab session in Alpha',
+            reservation_date=res_date,
+            start_time=datetime.time(9, 0),
+            end_time=datetime.time(10, 0),
+            expected_attendees=15,
+        )
+        self.res_2 = create_lab_reservation(
+            laboratory=self.lab_2,
+            actor=self.faculty,
+            title='Beta Workshop Session',
+            purpose='Workshop in Beta',
+            reservation_date=res_date,
+            start_time=datetime.time(11, 0),
+            end_time=datetime.time(12, 0),
+            expected_attendees=20,
+        )
+        self.res_3 = create_lab_reservation(
+            laboratory=self.lab_3,
+            actor=self.student,
+            title='Gamma Secret Session',
+            purpose='Session in Gamma',
+            reservation_date=res_date,
+            start_time=datetime.time(14, 0),
+            end_time=datetime.time(15, 0),
+            expected_attendees=10,
+        )
+
+        self.dept_admin = admin.site._registry[Department]
+        self.lab_admin = admin.site._registry[Laboratory]
+        self.res_admin = admin.site._registry[LabReservation]
+
+    def _request_for(self, user):
+        return type('Request', (), {'user': user})()
+
+    def test_active_admin_and_superuser_have_full_dept_lab_and_readonly_reservation_access(self):
+        for actor in (self.admin_user, self.superuser):
+            request = self._request_for(actor)
+
+            for model_admin, obj in ((self.dept_admin, self.dept), (self.lab_admin, self.lab_1)):
+                with self.subTest(user=actor.username, model=model_admin.model.__name__):
+                    self.assertTrue(model_admin.has_module_permission(request))
+                    self.assertTrue(model_admin.has_view_permission(request, obj))
+                    self.assertTrue(model_admin.has_add_permission(request))
+                    self.assertTrue(model_admin.has_change_permission(request, obj))
+                    self.assertTrue(model_admin.has_delete_permission(request, obj))
+
+            with self.subTest(user=actor.username, model='LabReservation'):
+                self.assertTrue(self.res_admin.has_module_permission(request))
+                self.assertTrue(self.res_admin.has_view_permission(request))
+                self.assertTrue(self.res_admin.has_view_permission(request, self.res_1))
+                self.assertTrue(self.res_admin.has_view_permission(request, self.res_3))
+                self.assertFalse(self.res_admin.has_add_permission(request))
+                self.assertFalse(self.res_admin.has_change_permission(request, self.res_1))
+                self.assertFalse(self.res_admin.has_delete_permission(request, self.res_1))
+                self.assertEqual(
+                    set(self.res_admin.get_queryset(request).values_list('pk', flat=True)),
+                    {self.res_1.pk, self.res_2.pk, self.res_3.pk},
+                )
+
+    def test_non_admin_and_inactive_users_denied_department_and_laboratory_admin(self):
+        denied_users = (
+            self.student,
+            self.faculty,
+            self.hod_faculty,
+            self.incharge_multi,
+            self.unassigned_incharge,
+            self.inactive_incharge,
+            self.inactive_admin,
+            self.inactive_superuser,
+            AnonymousUser(),
+        )
+
+        for actor in denied_users:
+            request = self._request_for(actor)
+            for model_admin, obj in ((self.dept_admin, self.dept), (self.lab_admin, self.lab_1)):
+                with self.subTest(user=getattr(actor, 'username', 'anon'), model=model_admin.model.__name__):
+                    self.assertFalse(model_admin.has_module_permission(request))
+                    self.assertFalse(model_admin.has_view_permission(request, obj))
+                    self.assertFalse(model_admin.has_add_permission(request))
+                    self.assertFalse(model_admin.has_change_permission(request, obj))
+                    self.assertFalse(model_admin.has_delete_permission(request, obj))
+                    self.assertEqual(model_admin.get_queryset(request).count(), 0)
+
+    def test_denied_users_cannot_access_lab_reservation_admin(self):
+        denied_users = (
+            self.student,
+            self.faculty,
+            self.hod_faculty,
+            self.unassigned_incharge,
+            self.inactive_incharge,
+            self.inactive_admin,
+            self.inactive_superuser,
+            AnonymousUser(),
+        )
+
+        for actor in denied_users:
+            request = self._request_for(actor)
+            with self.subTest(user=getattr(actor, 'username', 'anon')):
+                self.assertFalse(self.res_admin.has_module_permission(request))
+                self.assertFalse(self.res_admin.has_view_permission(request))
+                self.assertFalse(self.res_admin.has_view_permission(request, self.res_1))
+                self.assertFalse(self.res_admin.has_add_permission(request))
+                self.assertFalse(self.res_admin.has_change_permission(request, self.res_1))
+                self.assertFalse(self.res_admin.has_delete_permission(request, self.res_1))
+                self.assertEqual(self.res_admin.get_queryset(request).count(), 0)
+
+    def test_assigned_incharge_with_multiple_labs_has_scoped_readonly_reservation_access(self):
+        request = self._request_for(self.incharge_multi)
+
+        self.assertTrue(self.res_admin.has_module_permission(request))
+        self.assertTrue(self.res_admin.has_view_permission(request))
+        self.assertTrue(self.res_admin.has_view_permission(request, self.res_1))
+        self.assertTrue(self.res_admin.has_view_permission(request, self.res_2))
+        self.assertFalse(self.res_admin.has_view_permission(request, self.res_3))
+
+        self.assertFalse(self.res_admin.has_add_permission(request))
+        self.assertFalse(self.res_admin.has_change_permission(request, self.res_1))
+        self.assertFalse(self.res_admin.has_delete_permission(request, self.res_1))
+
+        scoped_pks = set(self.res_admin.get_queryset(request).values_list('pk', flat=True))
+        self.assertEqual(scoped_pks, {self.res_1.pk, self.res_2.pk})
+
+    def test_direct_changelist_and_object_urls_enforce_policy(self):
+        dept_list_url = reverse('admin:departments_department_changelist')
+        lab_list_url = reverse('admin:departments_laboratory_changelist')
+        res_list_url = reverse('admin:departments_labreservation_changelist')
+        res_add_url = reverse('admin:departments_labreservation_add')
+        res_1_change_url = reverse('admin:departments_labreservation_change', args=[self.res_1.pk])
+        res_3_change_url = reverse('admin:departments_labreservation_change', args=[self.res_3.pk])
+        res_1_delete_url = reverse('admin:departments_labreservation_delete', args=[self.res_1.pk])
+
+        # Active Admin and active superuser can access all three changelists and view reservation detail
+        for actor in (self.admin_user, self.superuser):
+            self.client.force_login(actor)
+            self.assertEqual(self.client.get(dept_list_url).status_code, 200)
+            self.assertEqual(self.client.get(lab_list_url).status_code, 200)
+            res_resp = self.client.get(res_list_url)
+            self.assertEqual(res_resp.status_code, 200)
+            self.assertContains(res_resp, 'Alpha Practical Session')
+            self.assertContains(res_resp, 'Gamma Secret Session')
+            self.assertEqual(self.client.get(res_1_change_url).status_code, 200)
+            self.assertEqual(self.client.get(res_add_url).status_code, 403)
+            self.assertEqual(self.client.get(res_1_delete_url).status_code, 403)
+
+        # Assigned Lab In-Charge: denied dept/lab, allowed scoped reservation changelist & own object view
+        self.client.force_login(self.incharge_multi)
+        self.assertEqual(self.client.get(dept_list_url).status_code, 403)
+        self.assertEqual(self.client.get(lab_list_url).status_code, 403)
+        self.assertEqual(self.client.get(res_1_change_url).status_code, 200)
+        self.assertEqual(self.client.get(res_add_url).status_code, 403)
+        self.assertEqual(self.client.get(res_1_delete_url).status_code, 403)
+
+        # Direct object URL for another lab's reservation must not succeed
+        other_obj_resp = self.client.get(res_3_change_url)
+        self.assertNotEqual(other_obj_resp.status_code, 200)
+
+        # Denied roles (including HOD faculty, unassigned incharge, inactive admin/superuser)
+        for actor in (
+            self.student,
+            self.faculty,
+            self.hod_faculty,
+            self.unassigned_incharge,
+            self.inactive_admin,
+            self.inactive_superuser,
+        ):
+            self.client.force_login(actor)
+            for url in (dept_list_url, lab_list_url, res_list_url, res_1_change_url):
+                resp = self.client.get(url)
+                self.assertNotEqual(resp.status_code, 200)
+
+    def test_reservation_changelist_search_filter_and_counts_are_isolated(self):
+        res_list_url = reverse('admin:departments_labreservation_changelist')
+        self.client.force_login(self.incharge_multi)
+
+        # Changelist shows only assigned labs' reservations and does not leak other lab in filter sidebar
+        resp = self.client.get(res_list_url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Alpha Practical Session')
+        self.assertContains(resp, 'Beta Workshop Session')
+        self.assertNotContains(resp, 'Gamma Secret Session')
+        self.assertNotContains(resp, 'DSEC-LAB-103')
+        self.assertContains(resp, '2 Lab Reservations')
+
+        # Searching for another lab's reservation title returns 0 results
+        search_other = self.client.get(res_list_url, {'q': 'Gamma Secret Session'})
+        self.assertEqual(search_other.status_code, 200)
+        self.assertNotContains(search_other, 'DSEC-LAB-103')
+        self.assertContains(search_other, '0 results')
+        self.assertContains(search_other, '0 Lab Reservations')
+
+        # Filtering directly by another lab's UUID returns 0 results
+        filter_other = self.client.get(res_list_url, {'laboratory__id__exact': str(self.lab_3.pk)})
+        self.assertEqual(filter_other.status_code, 200)
+        self.assertNotContains(filter_other, 'Gamma Secret Session')
+        self.assertContains(filter_other, '0 Lab Reservations')
+
+    def test_reservation_admin_blocks_mutations_and_bulk_delete(self):
+        res_list_url = reverse('admin:departments_labreservation_changelist')
+        res_1_change_url = reverse('admin:departments_labreservation_change', args=[self.res_1.pk])
+        factory = RequestFactory()
+
+        for actor in (self.admin_user, self.superuser, self.incharge_multi):
+            request = factory.get(res_list_url)
+            request.user = actor
+            self.assertNotIn('delete_selected', self.res_admin.get_actions(request))
+
+            self.client.force_login(actor)
+            post_change = self.client.post(res_1_change_url, {'title': 'Tampered Title'})
+            self.assertEqual(post_change.status_code, 403)
+
+            post_bulk_delete = self.client.post(
+                res_list_url,
+                {
+                    'action': 'delete_selected',
+                    '_selected_action': [str(self.res_1.pk)],
+                },
+            )
+            self.assertIn(post_bulk_delete.status_code, (200, 302, 403))
+            if post_bulk_delete.status_code == 200:
+                self.assertNotContains(post_bulk_delete, 'delete_selected')
+
+        self.res_1.refresh_from_db()
+        self.assertEqual(self.res_1.title, 'Alpha Practical Session')
+        self.assertTrue(LabReservation.objects.filter(pk=self.res_1.pk).exists())

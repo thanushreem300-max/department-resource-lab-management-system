@@ -6,7 +6,8 @@ import warnings
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
-from django.db import connection
+from django.db import IntegrityError, connection, transaction
+from django.template.loader import render_to_string
 from django.test import RequestFactory, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -18,6 +19,7 @@ from apps.inventory.models import Resource, ResourceCategory
 from apps.maintenance.models import MaintenanceTicket
 from apps.maintenance.services import TERMINAL_TICKET_STATUSES
 from apps.users.models import User
+from apps.workstations.models import Workstation
 
 
 class DashboardRoutingTests(TestCase):
@@ -87,7 +89,8 @@ class DashboardRoutingTests(TestCase):
         self.client.force_login(self.student)
         resp = self.client.get(reverse('core:student_dashboard'))
         self.assertEqual(resp.status_code, 200)
-        self.assertContains(resp, 'Dept. of Artificial Intelligence &amp; Machine Learning')
+        self.assertContains(resp, 'Department Not Assigned')
+        self.assertNotContains(resp, 'Dept. of Artificial Intelligence &amp; Machine Learning')
 
     def test_student_dashboard_with_assigned_department(self):
         dept = Department.objects.create(
@@ -236,6 +239,8 @@ class FacultyDepartmentScopingTests(TestCase):
         self.client.force_login(self.faculty_no_dept)
         resp = self.client.get(reverse('core:faculty_dashboard'))
         self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'Department Not Assigned')
+        self.assertContains(resp, 'Your account is not assigned to a department')
         self.assertEqual(list(resp.context['department_labs']), [])
         self.assertEqual(resp.context['department_labs_count'], 0)
         self.assertEqual(list(resp.context['relevant_complaints']), [])
@@ -244,6 +249,71 @@ class FacultyDepartmentScopingTests(TestCase):
         self.assertNotContains(resp, self.lab_aiml.name)
         self.assertNotContains(resp, self.aiml_open.ticket_number)
         self.assertNotContains(resp, self.cse_open.ticket_number)
+
+        fac_reports = self.client.get(reverse('maintenance:faculty_reports'))
+        self.assertEqual(fac_reports.status_code, 200)
+        self.assertFalse(fac_reports.context['has_department'])
+        self.assertContains(fac_reports, 'Your account is not assigned to a department')
+
+    def test_batch_a_dashboard_and_managed_labs_navigation_and_privacy(self):
+        ws_list_url = reverse('workstations:workstation_list')
+        req_list_url = reverse('workstations:requirement_list')
+
+        self.client.force_login(self.admin)
+        admin_dash = self.client.get(reverse('core:admin_dashboard'))
+        self.assertEqual(admin_dash.status_code, 200)
+        self.assertContains(admin_dash, ws_list_url)
+        self.assertContains(admin_dash, req_list_url)
+
+        admin_labs = self.client.get(reverse('departments:managed_labs'))
+        self.assertEqual(admin_labs.status_code, 200)
+        self.assertContains(admin_labs, f'{ws_list_url}?laboratory={self.lab_aiml.pk}')
+        self.assertContains(admin_labs, f'{req_list_url}?laboratory={self.lab_aiml.pk}')
+
+        self.client.force_login(self.incharge_aiml)
+        ic_dash = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(ic_dash.status_code, 200)
+        self.assertContains(ic_dash, ws_list_url)
+        self.assertContains(ic_dash, req_list_url)
+        self.assertContains(ic_dash, 'Low Stock Alerts')
+        self.assertContains(ic_dash, 'Artificial Intelligence &amp; Machine Learning')
+
+        incharge_no_dept = User.objects.create_user(
+            username='core_ic_nodept',
+            email='core_ic_nodept@college.edu',
+            university_id='STF-SC-NONE',
+            password='Password123!',
+            role=User.Role.LAB_INCHARGE,
+            department=None,
+            must_change_password=False,
+        )
+        self.client.force_login(incharge_no_dept)
+        ic_no_dept_dash = self.client.get(reverse('core:lab_incharge_dashboard'))
+        self.assertEqual(ic_no_dept_dash.status_code, 200)
+        self.assertContains(ic_no_dept_dash, 'Department Not Assigned')
+        self.assertNotContains(ic_no_dept_dash, 'Dept. of Artificial Intelligence &amp; Machine Learning')
+
+        self.client.force_login(self.incharge_aiml)
+
+        ic_labs = self.client.get(reverse('departments:managed_labs'))
+        self.assertContains(ic_labs, f'{ws_list_url}?laboratory={self.lab_aiml.pk}')
+        self.assertContains(ic_labs, f'{req_list_url}?laboratory={self.lab_aiml.pk}')
+        self.assertNotContains(ic_labs, str(self.lab_cse.pk))
+
+        self.client.force_login(self.faculty_aiml)
+        fac_dash = self.client.get(reverse('core:faculty_dashboard'))
+        self.assertEqual(fac_dash.status_code, 200)
+        self.assertContains(fac_dash, ws_list_url)
+        self.assertContains(fac_dash, req_list_url)
+        self.assertNotContains(fac_dash, reverse('workstations:workstation_create'))
+        self.assertNotContains(fac_dash, reverse('workstations:requirement_create'))
+        self.assertNotContains(fac_dash, 'Your account is not assigned to a department')
+
+        self.client.force_login(self.student)
+        stu_dash = self.client.get(reverse('core:student_dashboard'))
+        self.assertEqual(stu_dash.status_code, 200)
+        self.assertNotContains(stu_dash, ws_list_url)
+        self.assertNotContains(stu_dash, req_list_url)
 
     def test_faculty_with_department_sees_only_own_department_dashboard_data(self):
         self.client.force_login(self.faculty_aiml)
@@ -478,6 +548,151 @@ class FacultyDepartmentScopingTests(TestCase):
                 resp = self.client.get(url)
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(len(ctx), baseline_queries[url], msg=f'Query count grew for {url}')
+
+    def test_student_dashboard_workstation_fallback_and_privacy(self):
+        category, _ = ResourceCategory.objects.get_or_create(
+            slug='computer-equipment',
+            defaults={'name': 'Computer Equipment'},
+        )
+        desktop_aiml = Resource.objects.create(
+            name='Student Dash Desktop',
+            asset_tag='BIT-AIML-SD-01',
+            category=category,
+            laboratory=self.lab_aiml,
+            quantity=2,
+            available_quantity=2,
+            status=Resource.ResourceStatus.AVAILABLE,
+            condition=Resource.Condition.GOOD,
+            storage_location='Room 721A',
+        )
+        ws_aiml = Workstation.objects.create(
+            laboratory=self.lab_aiml,
+            resource=desktop_aiml,
+            code='WS-SD-01',
+            hostname='ws-sd-01.secret.local',
+            ip_address='10.72.9.101',
+            seat_location='Row 1 Seat 1',
+            status=Workstation.OperationalStatus.OPERATIONAL,
+        )
+
+        # Existing student dashboard behavior renders pre-existing complaints cleanly
+        self.client.force_login(self.student)
+        dash_url = reverse('core:student_dashboard')
+        baseline_resp = self.client.get(dash_url)
+        self.assertEqual(baseline_resp.status_code, 200)
+        baseline_html = baseline_resp.content.decode()
+        row_start = baseline_html.find(self.aiml_open.ticket_number)
+        self.assertNotEqual(row_start, -1)
+        row_end = baseline_html.find('</tr>', row_start)
+        self.assertIn(self.lab_aiml.name, baseline_html[row_start:row_end])
+
+        # DB constraint chk_mnt_lab_or_resource_req forbids both laboratory=None and resource=None
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                MaintenanceTicket.objects.bulk_create([
+                    MaintenanceTicket(
+                        ticket_number='MNT-SD-WS-BOTH-NULL',
+                        laboratory=None,
+                        resource=None,
+                        workstation=ws_aiml,
+                        category=MaintenanceTicket.ProblemCategory.DESKTOP,
+                        reported_by=self.student,
+                        title='Both Null Workstation Ticket',
+                        description='Blocked by chk_mnt_lab_or_resource_req.',
+                        status=MaintenanceTicket.MaintenanceStatus.OPEN,
+                    )
+                ])
+
+        # ORM workstation-only create populates laboratory & resource automatically
+        orm_ws_ticket = MaintenanceTicket.objects.create(
+            workstation=ws_aiml,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            reported_by=self.student,
+            title='ORM Workstation Ticket',
+            description='Workstation monitor flicker.',
+            status=MaintenanceTicket.MaintenanceStatus.OPEN,
+        )
+        self.assertEqual(orm_ws_ticket.laboratory_id, self.lab_aiml.pk)
+        self.assertEqual(orm_ws_ticket.resource_id, desktop_aiml.pk)
+
+        # Null-laboratory workstation row (resource set as required by chk_mnt_lab_or_resource_req)
+        MaintenanceTicket.objects.bulk_create([
+            MaintenanceTicket(
+                ticket_number='MNT-SD-WS-NULLLAB',
+                laboratory=None,
+                resource=desktop_aiml,
+                workstation=ws_aiml,
+                category=MaintenanceTicket.ProblemCategory.KEYBOARD_MOUSE,
+                reported_by=self.student,
+                title='Null Lab Workstation Ticket',
+                description='Keyboard issue on workstation.',
+                status=MaintenanceTicket.MaintenanceStatus.OPEN,
+            )
+        ])
+
+        # Student dashboard displays workstation tickets with lab name without exposing sensitive fields
+        resp = self.client.get(dash_url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.context['total_complaints_count'], 7)
+        self.assertEqual(resp.context['open_complaints_count'], 4)
+        html = resp.content.decode()
+        for ticket_num in (orm_ws_ticket.ticket_number, 'MNT-SD-WS-NULLLAB'):
+            row_start = html.find(ticket_num)
+            self.assertNotEqual(row_start, -1, msg=f'Missing {ticket_num} in student dashboard')
+            row_end = html.find('</tr>', row_start)
+            self.assertIn(self.lab_aiml.name, html[row_start:row_end])
+
+        for secret in (ws_aiml.hostname, str(ws_aiml.ip_address), desktop_aiml.asset_tag):
+            self.assertNotIn(secret, html)
+
+        # Directly exercise the defensive {% elif item.workstation %} branch (laboratory=None, resource=None)
+        ws_only_render = MaintenanceTicket(
+            ticket_number='MNT-SD-WS-DEF',
+            laboratory=None,
+            resource=None,
+            workstation=ws_aiml,
+            category=MaintenanceTicket.ProblemCategory.DESKTOP,
+            reported_by=self.student,
+            title='Defensive Workstation Only Render',
+            description='Tests elif item.workstation template branch.',
+            status=MaintenanceTicket.MaintenanceStatus.OPEN,
+        )
+        no_lab_render = MaintenanceTicket(
+            ticket_number='MNT-SD-NONE-DEF',
+            laboratory=None,
+            resource=None,
+            workstation=None,
+            category=MaintenanceTicket.ProblemCategory.OTHER_FACILITIES,
+            reported_by=self.student,
+            title='Defensive No Lab Fallback',
+            description='Tests else em-dash fallback.',
+            status=MaintenanceTicket.MaintenanceStatus.OPEN,
+        )
+        rf = RequestFactory()
+        req = rf.get(dash_url)
+        req.user = self.student
+        rendered = render_to_string(
+            'dashboards/student_dashboard.html',
+            {
+                'user': self.student,
+                'recent_complaints': [ws_only_render, no_lab_render],
+                'total_complaints_count': 2,
+                'open_complaints_count': 2,
+                'resolved_complaints_count': 0,
+                'recent_reservations': [],
+                'reservations_count': 0,
+                'available_resources_count': 2,
+            },
+            request=req,
+        )
+        ws_row_start = rendered.find('MNT-SD-WS-DEF')
+        ws_row_end = rendered.find('</tr>', ws_row_start)
+        self.assertIn(self.lab_aiml.name, rendered[ws_row_start:ws_row_end])
+        none_row_start = rendered.find('MNT-SD-NONE-DEF')
+        none_row_end = rendered.find('</tr>', none_row_start)
+        self.assertIn('—', rendered[none_row_start:none_row_end])
+        for secret in (ws_aiml.hostname, str(ws_aiml.ip_address), desktop_aiml.asset_tag):
+            self.assertNotIn(secret, rendered)
 
 
 class InstitutionalContextAndSettingsTests(TestCase):

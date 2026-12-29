@@ -1,0 +1,165 @@
+{% extends 'base.html' %}
+
+{% block title %}{{ facility_request.item_name }} | Department Facilities | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb small mb-0">
+        <li class="breadcrumb-item"><a href="{% url 'dashboard' %}" class="text-decoration-none">Dashboard</a></li>
+        <li class="breadcrumb-item">
+            <a href="{% if is_facility_admin %}{% url 'facilities:admin_dashboard' %}{% else %}{% url 'facilities:requester_dashboard' %}{% endif %}" class="text-decoration-none">
+                Department Facilities
+            </a>
+        </li>
+        <li class="breadcrumb-item active" aria-current="page">{{ facility_request.item_name }}</li>
+    </ol>
+</nav>
+
+<div class="row g-4">
+    <div class="col-lg-7">
+        <div class="drlms-card p-4 mb-4">
+            <div class="d-flex justify-content-between align-items-start gap-2 mb-3">
+                <div class="d-flex align-items-center gap-2">
+                    <span class="drlms-brand-mark d-inline-flex align-items-center justify-content-center">
+                        <i class="bi {{ category_icon }} fs-5"></i>
+                    </span>
+                    <div>
+                        <h2 class="h4 fw-bold text-navy mb-0">{{ facility_request.item_name }}</h2>
+                        <div class="small text-muted">{{ facility_request.get_category_display }} &bull; Quantity: {{ facility_request.quantity }}</div>
+                    </div>
+                </div>
+                <span class="badge {{ status_badge }} fs-6">{{ facility_request.get_status_display }}</span>
+            </div>
+
+            <dl class="row small mb-0">
+                <dt class="col-sm-4 text-muted">Department</dt>
+                <dd class="col-sm-8 fw-semibold">{{ facility_request.department.name }}</dd>
+
+                <dt class="col-sm-4 text-muted">Requested By</dt>
+                <dd class="col-sm-8">{{ facility_request.requested_by.get_full_name|default:facility_request.requested_by.username }} ({{ facility_request.requested_by.university_id }})</dd>
+
+                <dt class="col-sm-4 text-muted">Location</dt>
+                <dd class="col-sm-8">{{ facility_request.location_display }}</dd>
+
+                <dt class="col-sm-4 text-muted">Reason / Description</dt>
+                <dd class="col-sm-8">{{ facility_request.reason }}</dd>
+
+                <dt class="col-sm-4 text-muted">Submitted At</dt>
+                <dd class="col-sm-8">{{ facility_request.created_at|date:"d M Y, H:i" }}</dd>
+
+                {% if facility_request.admin_remarks %}
+                    <dt class="col-sm-4 text-muted">Admin Remarks</dt>
+                    <dd class="col-sm-8">{{ facility_request.admin_remarks }}</dd>
+                {% endif %}
+
+                {% if facility_request.rejection_reason %}
+                    <dt class="col-sm-4 text-danger">Rejection Reason</dt>
+                    <dd class="col-sm-8 text-danger fw-semibold">{{ facility_request.rejection_reason }}</dd>
+                {% endif %}
+
+                {% if facility_request.reviewed_by %}
+                    <dt class="col-sm-4 text-muted">Last Reviewed By</dt>
+                    <dd class="col-sm-8">{{ facility_request.reviewed_by.university_id }} ({{ facility_request.reviewed_at|date:"d M Y, H:i" }})</dd>
+                {% endif %}
+
+                {% if facility_request.fulfilled_at %}
+                    <dt class="col-sm-4 text-success">Fulfilled At</dt>
+                    <dd class="col-sm-8 text-success fw-semibold">{{ facility_request.fulfilled_at|date:"d M Y, H:i" }}</dd>
+                {% endif %}
+            </dl>
+        </div>
+
+        <!-- History Timeline -->
+        <div class="drlms-card p-4">
+            <h5 class="fw-bold text-navy mb-3"><i class="bi bi-clock-history me-2 text-cyan-dark"></i>Request History</h5>
+            <ul class="list-group list-group-flush small">
+                {% for entry in history_entries %}
+                    <li class="list-group-item px-0">
+                        <div class="d-flex justify-content-between align-items-center mb-1">
+                            <span class="fw-semibold text-navy">
+                                {% if entry.from_status %}{{ entry.from_status }} &rarr; {% endif %}{{ entry.to_status }}
+                            </span>
+                            <span class="text-muted">{{ entry.created_at|date:"d M Y, H:i" }}</span>
+                        </div>
+                        <div class="text-muted">{{ entry.note }}</div>
+                        {% if entry.actor %}
+                            <div class="text-muted mt-1" style="font-size: 0.78rem;">Actor: {{ entry.actor.university_id }}</div>
+                        {% endif %}
+                    </li>
+                {% empty %}
+                    <li class="list-group-item px-0 text-muted">No history entries recorded.</li>
+                {% endfor %}
+            </ul>
+        </div>
+    </div>
+
+    {% if can_admin_act %}
+        <div class="col-lg-5">
+            <div class="drlms-card p-4">
+                <h5 class="fw-bold text-navy mb-3"><i class="bi bi-shield-check me-2 text-cyan-dark"></i>Admin Actions</h5>
+
+                {% if can_approve %}
+                    <form method="post" action="{% url 'facilities:request_approve' facility_request.pk %}" class="mb-3">
+                        {% csrf_token %}
+                        <label class="form-label small fw-semibold">Approval Remarks (Optional)</label>
+                        <input type="text" name="admin_remarks" class="form-control form-control-sm mb-2" placeholder="Optional approval note...">
+                        <button type="submit" class="btn btn-sm btn-success w-100 fw-semibold">
+                            <i class="bi bi-check-circle me-1"></i>Approve Request
+                        </button>
+                    </form>
+                {% endif %}
+
+                {% if can_in_progress %}
+                    <form method="post" action="{% url 'facilities:request_in_progress' facility_request.pk %}" class="mb-3">
+                        {% csrf_token %}
+                        <label class="form-label small fw-semibold">Procurement / Fulfilment Update (Optional)</label>
+                        <input type="text" name="admin_remarks" class="form-control form-control-sm mb-2" placeholder="e.g. Ordered from vendor...">
+                        <button type="submit" class="btn btn-sm btn-primary w-100 fw-semibold">
+                            <i class="bi bi-arrow-repeat me-1"></i>Mark In Progress
+                        </button>
+                    </form>
+                {% endif %}
+
+                {% if can_fulfill %}
+                    <form method="post" action="{% url 'facilities:request_fulfill' facility_request.pk %}" class="mb-3">
+                        {% csrf_token %}
+                        <label class="form-label small fw-semibold">Fulfilment Completion Note (Optional)</label>
+                        <input type="text" name="admin_remarks" class="form-control form-control-sm mb-2" placeholder="e.g. Delivered and installed...">
+                        <button type="submit" class="btn btn-sm drlms-btn-navy w-100 fw-semibold">
+                            <i class="bi bi-check2-all me-1"></i>Mark Fulfilled
+                        </button>
+                    </form>
+                {% endif %}
+
+                {% if can_reject %}
+                    <hr>
+                    <form method="post" action="{% url 'facilities:request_reject' facility_request.pk %}" class="mb-3">
+                        {% csrf_token %}
+                        <div class="mb-2">
+                            <label class="form-label small fw-semibold text-danger">Rejection Reason *</label>
+                            {{ reject_form.rejection_reason }}
+                        </div>
+                        <div class="mb-2">
+                            <label class="form-label small fw-semibold">Additional Remarks (Optional)</label>
+                            {{ reject_form.admin_remarks }}
+                        </div>
+                        <button type="submit" class="btn btn-sm btn-danger w-100 fw-semibold">
+                            <i class="bi bi-x-circle me-1"></i>Reject Request
+                        </button>
+                    </form>
+                {% endif %}
+
+                <hr>
+                <form method="post" action="{% url 'facilities:request_remarks' facility_request.pk %}">
+                    {% csrf_token %}
+                    <label class="form-label small fw-semibold">Update Administrative Remarks</label>
+                    {{ remarks_form.admin_remarks }}
+                    <button type="submit" class="btn btn-sm btn-outline-secondary w-100 mt-2 fw-semibold">
+                        Save Remarks
+                    </button>
+                </form>
+            </div>
+        </div>
+    {% endif %}
+</div>
+{% endblock %}

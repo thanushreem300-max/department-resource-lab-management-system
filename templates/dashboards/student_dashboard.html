@@ -9,7 +9,7 @@
         <p class="text-muted small mb-0">
             {{ user.get_full_name|default:user.username }}
             &bull; USN: <strong class="text-navy">{{ user.university_id }}</strong>
-            &bull; {% if user.department %}{{ user.department.name }}{% else %}Dept. of Artificial Intelligence &amp; Machine Learning{% endif %}
+            &bull; {% if user.department %}{{ user.department.name }}{% else %}Department Not Assigned{% endif %}
         </p>
     </div>
     <div class="d-flex flex-wrap gap-2">
@@ -101,6 +101,8 @@
                                         {{ item.laboratory.name }}
                                     {% elif item.resource %}
                                         {{ item.resource.laboratory.name }}
+                                    {% elif item.workstation %}
+                                        {{ item.workstation.laboratory.name }}
                                     {% else %}—{% endif %}
                                 </td>
                                 <td class="small">{{ item.title }}</td>

@@ -205,6 +205,81 @@
     </div>
 </div>
 
+{% if can_view_workstation_tickets %}
+<!-- Maintenance Tickets Panel (Admin & assigned Lab In-Charge only) -->
+<div class="drlms-card mt-4">
+    <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <h6 class="fw-bold text-navy mb-0">
+            <i class="bi bi-wrench-adjustable me-2 text-cyan-dark"></i>Maintenance Tickets
+        </h6>
+        <div class="d-flex flex-wrap gap-2">
+            <span class="badge bg-warning text-dark badge-status">{{ active_tickets_count }} Active</span>
+            <span class="badge bg-light text-dark border">{{ historical_tickets_count }} Closed / Historical</span>
+        </div>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0">
+            <thead>
+                <tr>
+                    <th>Tracking ID</th>
+                    <th>Category</th>
+                    <th>Problem</th>
+                    <th>Severity</th>
+                    <th>Status</th>
+                    <th>Resolution Remarks</th>
+                    <th>Reported</th>
+                    <th class="text-end">Action</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for ticket in workstation_tickets %}
+                    <tr>
+                        <td class="fw-semibold text-navy small text-nowrap">
+                            <a href="{% url 'maintenance:ticket_detail' ticket.pk %}" class="text-navy text-decoration-none">{{ ticket.ticket_number }}</a>
+                        </td>
+                        <td class="small">{{ ticket.get_category_display }}</td>
+                        <td class="small fw-semibold text-navy">{{ ticket.title }}</td>
+                        <td>
+                            {% if ticket.severity == 'CRITICAL' %}
+                                <span class="badge bg-danger badge-status">Critical</span>
+                            {% elif ticket.severity == 'HIGH' %}
+                                <span class="badge bg-warning text-dark badge-status">High</span>
+                            {% elif ticket.severity == 'MEDIUM' %}
+                                <span class="badge bg-info text-dark badge-status">Medium</span>
+                            {% else %}
+                                <span class="badge bg-secondary badge-status">Low</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if ticket.status == 'RESOLVED' %}
+                                <span class="badge bg-success badge-status">{{ ticket.get_status_display }}</span>
+                            {% elif ticket.status == 'UNABLE_TO_RESOLVE' or ticket.status == 'SCRAPPED' %}
+                                <span class="badge bg-danger badge-status">{{ ticket.get_status_display }}</span>
+                            {% elif ticket.status == 'IN_PROGRESS' %}
+                                <span class="badge bg-info text-dark badge-status">{{ ticket.get_status_display }}</span>
+                            {% else %}
+                                <span class="badge bg-warning text-dark badge-status">{{ ticket.get_status_display }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="small text-muted">{{ ticket.resolution_remarks|default:"—"|truncatechars:50 }}</td>
+                        <td class="small text-muted text-nowrap">{{ ticket.created_at|date:"d M Y" }}</td>
+                        <td class="text-end text-nowrap">
+                            <a href="{% url 'maintenance:ticket_detail' ticket.pk %}" class="btn btn-sm btn-outline-dark">Manage</a>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="8" class="text-center text-muted py-4 small">
+                            No maintenance tickets linked to this workstation yet.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
 <!-- Verification History (read-only immutable snapshots) -->
 <div class="drlms-card mt-4">
     <div class="px-3 py-3 border-bottom drlms-surface-muted d-flex justify-content-between align-items-center">

@@ -13,6 +13,13 @@
     </a>
 </div>
 
+{% if not has_department %}
+    <div class="alert alert-warning border small mb-4" role="alert">
+        <i class="bi bi-exclamation-triangle me-1"></i>
+        Your account is not assigned to a department, so no department laboratories or problem reports are visible. Please contact an administrator.
+    </div>
+{% endif %}
+
 <div class="row g-3 mb-4">
     {% for lab in department_labs %}
         <div class="col-md-6">
@@ -78,6 +85,8 @@
                                 {{ item.laboratory.name }}
                             {% elif item.resource %}
                                 {{ item.resource.laboratory.name }}
+                            {% elif item.workstation %}
+                                {{ item.workstation.laboratory.name }}
                             {% else %}—{% endif %}
                         </td>
                         <td class="small">{{ item.get_category_display }}</td>

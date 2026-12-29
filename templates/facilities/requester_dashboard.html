@@ -1,0 +1,147 @@
+{% extends 'base.html' %}
+
+{% block title %}Department Facilities &amp; Requirements | BIT {{ portal_department.code|default:"AIML" }} DRLMS{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+    <ol class="breadcrumb small mb-0">
+        <li class="breadcrumb-item"><a href="{% url 'dashboard' %}" class="text-decoration-none">Dashboard</a></li>
+        <li class="breadcrumb-item active" aria-current="page">Department Facilities</li>
+    </ol>
+</nav>
+
+<div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
+    <div>
+        <h2 class="h3 fw-bold text-navy mb-1">Department Facilities &amp; Requirements</h2>
+        <p class="text-muted small mb-0">
+            Request furniture, water facilities, stationery, electrical items, and other department essentials.
+        </p>
+    </div>
+    <a href="{% url 'facilities:request_create' %}" class="btn btn-sm drlms-btn-navy fw-semibold">
+        <i class="bi bi-plus-circle me-1"></i>Submit New Request
+    </a>
+</div>
+
+<!-- Summary Cards -->
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card accent-cyan p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Total</div>
+            <div class="h3 fw-bold text-navy mt-2 mb-0">{{ total_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Pending</div>
+            <div class="h3 fw-bold text-warning mt-2 mb-0">{{ pending_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Approved</div>
+            <div class="h3 fw-bold text-info mt-2 mb-0">{{ approved_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">In Progress</div>
+            <div class="h3 fw-bold text-primary mt-2 mb-0">{{ in_progress_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Rejected</div>
+            <div class="h3 fw-bold text-danger mt-2 mb-0">{{ rejected_count }}</div>
+        </div>
+    </div>
+    <div class="col-6 col-md-4 col-xl-2">
+        <div class="drlms-stat-card p-3 h-100">
+            <div class="text-muted small fw-semibold text-uppercase">Fulfilled</div>
+            <div class="h3 fw-bold text-success mt-2 mb-0">{{ fulfilled_count }}</div>
+        </div>
+    </div>
+</div>
+
+<!-- Search & Filters -->
+<div class="drlms-card p-3 mb-4">
+    <form method="get" class="row g-2 align-items-end">
+        <div class="col-md-4">
+            <label for="id_q" class="form-label small fw-semibold text-muted">Search Requests</label>
+            <input id="id_q" type="text" name="q" value="{{ search_query }}" class="form-control form-control-sm" placeholder="Item, location, or reason...">
+        </div>
+        <div class="col-md-3">
+            <label for="id_category" class="form-label small fw-semibold text-muted">Category</label>
+            <select id="id_category" name="category" class="form-select form-select-sm">
+                <option value="">All Categories</option>
+                {% for val, label in category_choices %}
+                    <option value="{{ val }}" {% if selected_category == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label for="id_status" class="form-label small fw-semibold text-muted">Status</label>
+            <select id="id_status" name="status" class="form-select form-select-sm">
+                <option value="">All Statuses</option>
+                {% for val, label in status_choices %}
+                    <option value="{{ val }}" {% if selected_status == val %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-2 d-flex gap-2">
+            <button type="submit" class="btn btn-sm drlms-btn-navy fw-semibold w-100">Filter</button>
+            <a href="{% url 'facilities:requester_dashboard' %}" class="btn btn-sm btn-outline-secondary">Reset</a>
+        </div>
+    </form>
+</div>
+
+<!-- My Submitted Requests Table -->
+<div class="drlms-card p-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <h5 class="fw-bold text-navy mb-0"><i class="bi bi-clock-history me-2 text-cyan-dark"></i>My Department Facility Requests</h5>
+        <span class="badge drlms-navy-badge">{{ requests_list|length }} record{{ requests_list|length|pluralize }}</span>
+    </div>
+
+    <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0 small">
+            <thead class="table-light">
+                <tr>
+                    <th>Item</th>
+                    <th>Category</th>
+                    <th>Qty</th>
+                    <th>Location</th>
+                    <th>Status</th>
+                    <th>Submitted</th>
+                    <th class="text-end">Details</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for req in requests_list %}
+                    <tr>
+                        <td class="fw-semibold text-navy">{{ req.item_name }}</td>
+                        <td>{{ req.get_category_display }}</td>
+                        <td>{{ req.quantity }}</td>
+                        <td>{{ req.location_display }}</td>
+                        <td>
+                            <span class="badge {% if req.status == 'PENDING' %}bg-warning text-dark{% elif req.status == 'APPROVED' %}bg-info text-dark{% elif req.status == 'IN_PROGRESS' %}bg-primary{% elif req.status == 'REJECTED' %}bg-danger{% else %}bg-success{% endif %}">
+                                {{ req.get_status_display }}
+                            </span>
+                        </td>
+                        <td class="text-muted">{{ req.created_at|date:"d M Y, H:i" }}</td>
+                        <td class="text-end">
+                            <a href="{% url 'facilities:request_detail' req.pk %}" class="btn btn-sm btn-outline-primary">
+                                View
+                            </a>
+                        </td>
+                    </tr>
+                {% empty %}
+                    <tr>
+                        <td colspan="7" class="text-center text-muted py-4">
+                            No department facility requests found.
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endblock %}

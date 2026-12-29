@@ -1,6 +1,8 @@
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.contrib.auth.views import LoginView, LogoutView, PasswordChangeDoneView, PasswordChangeView
+from django.core.exceptions import PermissionDenied
+from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import redirect
 from django.urls import reverse, reverse_lazy
@@ -16,6 +18,11 @@ from apps.users.forms import (
 )
 from apps.users.models import User
 from apps.users.permissions import RoleRequiredMixin
+from apps.users.services import (
+    get_admin_update_errors,
+    lock_active_admin_pks,
+    lock_active_admin_pks_for_actor,
+)
 
 
 class DRLMSLoginView(LoginView):
@@ -171,14 +178,16 @@ class AdminUserCreateView(RoleRequiredMixin, CreateView):
     success_url = reverse_lazy('users:user_list')
 
     def form_valid(self, form):
-        response = super().form_valid(form)
-        log_audit_event(
-            actor=self.request.user,
-            action=AuditLog.AuditAction.CREATE,
-            target=self.object,
-            request=self.request,
-            changes={'role': self.object.role, 'university_id': self.object.university_id},
-        )
+        with transaction.atomic():
+            lock_active_admin_pks_for_actor(actor=self.request.user)
+            response = super().form_valid(form)
+            log_audit_event(
+                actor=self.request.user,
+                action=AuditLog.AuditAction.CREATE,
+                target=self.object,
+                request=self.request,
+                changes={'role': self.object.role, 'university_id': self.object.university_id},
+            )
         messages.success(self.request, f'User {self.object.university_id} created successfully.')
         return response
 
@@ -200,16 +209,33 @@ class AdminUserUpdateView(RoleRequiredMixin, UpdateView):
 
     def form_valid(self, form):
         user_obj = form.save(commit=False)
-        if user_obj.pk == self.request.user.pk and not user_obj.is_active:
-            form.add_error('is_active', 'You cannot deactivate your own active administrator account.')
-            return self.form_invalid(form)
-        user_obj.save()
-        log_audit_event(
-            actor=self.request.user,
-            action=AuditLog.AuditAction.UPDATE,
-            target=user_obj,
-            request=self.request,
-            changes={'role': user_obj.role, 'is_active': user_obj.is_active},
-        )
+
+        with transaction.atomic():
+            if not self.request.user.is_superuser:
+                lock_active_admin_pks(extra_user_pks=[user_obj.pk])
+                if User.objects.filter(pk=user_obj.pk, is_superuser=True).exists():
+                    raise PermissionDenied('Only superusers may modify superuser accounts.')
+
+            errors = get_admin_update_errors(
+                target_pk=user_obj.pk,
+                actor=self.request.user,
+                next_is_active=user_obj.is_active,
+                next_role=user_obj.role,
+                next_is_superuser=getattr(user_obj, 'is_superuser', False),
+            )
+            if errors:
+                for field_name, msg in errors:
+                    target_field = field_name if (field_name and field_name in form.fields) else None
+                    form.add_error(target_field, msg)
+                return self.form_invalid(form)
+
+            user_obj.save()
+            log_audit_event(
+                actor=self.request.user,
+                action=AuditLog.AuditAction.UPDATE,
+                target=user_obj,
+                request=self.request,
+                changes={'role': user_obj.role, 'is_active': user_obj.is_active},
+            )
         messages.success(self.request, f'User {user_obj.university_id} updated successfully.')
         return redirect(self.success_url)

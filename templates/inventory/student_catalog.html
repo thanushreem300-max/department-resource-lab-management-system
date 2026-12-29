@@ -57,11 +57,11 @@
 <!-- Search & Filters -->
 <div class="drlms-card p-3 mb-4">
     <form method="get" class="row g-2 align-items-end">
-        <div class="col-md-4">
+        <div class="col-md-3">
             <label for="id_q" class="form-label small fw-semibold text-muted">Search Equipment</label>
             <input id="id_q" type="text" name="q" value="{{ search_query }}" class="form-control form-control-sm" placeholder="Equipment name, brand, model, or category...">
         </div>
-        <div class="col-md-4">
+        <div class="col-md-3">
             <label for="id_laboratory" class="form-label small fw-semibold text-muted">Laboratory</label>
             <select id="id_laboratory" name="laboratory" class="form-select form-select-sm">
                 <option value="">All Laboratories</option>
@@ -72,7 +72,7 @@
                 {% endfor %}
             </select>
         </div>
-        <div class="col-md-4">
+        <div class="col-md-3">
             <label for="id_category" class="form-label small fw-semibold text-muted">Category</label>
             <select id="id_category" name="category" class="form-select form-select-sm">
                 <option value="">All Categories</option>
@@ -81,6 +81,15 @@
                         {{ cat.name }}
                     </option>
                 {% endfor %}
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label for="id_availability" class="form-label small fw-semibold text-muted">Availability</label>
+            <select id="id_availability" name="availability" class="form-select form-select-sm">
+                <option value="" {% if not selected_availability %}selected{% endif %}>Browse Categories</option>
+                <option value="all" {% if selected_availability == 'all' %}selected{% endif %}>All Resources</option>
+                <option value="available" {% if selected_availability == 'available' %}selected{% endif %}>Available</option>
+                <option value="unavailable" {% if selected_availability == 'unavailable' %}selected{% endif %}>Not Available</option>
             </select>
         </div>
         <div class="col-12 d-flex flex-wrap justify-content-end gap-2 mt-2">
@@ -146,7 +155,7 @@
                         {% if cat.available_units > 0 %}
                             <span class="badge bg-success badge-status">Available</span>
                         {% else %}
-                            <span class="badge bg-secondary badge-status">Unavailable</span>
+                            <span class="badge bg-danger badge-status">Not Available</span>
                         {% endif %}
                     </div>
 
@@ -200,9 +209,9 @@
                             {{ card.category_name }}
                         </a>
                         {% if card.is_available %}
-                            <span class="badge bg-success badge-status">{{ card.status_label }}</span>
+                            <span class="badge bg-success badge-status">Available</span>
                         {% else %}
-                            <span class="badge bg-secondary badge-status">{{ card.status_label }}</span>
+                            <span class="badge bg-danger badge-status">Not Available</span>
                         {% endif %}
                     </div>
 
@@ -241,7 +250,7 @@
             <ul class="pagination pagination-sm justify-content-center mb-0">
                 {% if page_obj.has_previous %}
                     <li class="page-item">
-                        <a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}{% if selected_laboratory %}&amp;laboratory={{ selected_laboratory|urlencode }}{% endif %}{% if selected_category %}&amp;category={{ selected_category|urlencode }}{% endif %}{% if selected_status %}&amp;status={{ selected_status|urlencode }}{% endif %}">
+                        <a class="page-link" href="?page={{ page_obj.previous_page_number }}{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}{% if selected_laboratory %}&amp;laboratory={{ selected_laboratory|urlencode }}{% endif %}{% if selected_category %}&amp;category={{ selected_category|urlencode }}{% endif %}{% if selected_availability %}&amp;availability={{ selected_availability|urlencode }}{% endif %}{% if selected_status %}&amp;status={{ selected_status|urlencode }}{% endif %}">
                             Previous
                         </a>
                     </li>
@@ -253,7 +262,7 @@
                 </li>
                 {% if page_obj.has_next %}
                     <li class="page-item">
-                        <a class="page-link" href="?page={{ page_obj.next_page_number }}{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}{% if selected_laboratory %}&amp;laboratory={{ selected_laboratory|urlencode }}{% endif %}{% if selected_category %}&amp;category={{ selected_category|urlencode }}{% endif %}{% if selected_status %}&amp;status={{ selected_status|urlencode }}{% endif %}">
+                        <a class="page-link" href="?page={{ page_obj.next_page_number }}{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}{% if selected_laboratory %}&amp;laboratory={{ selected_laboratory|urlencode }}{% endif %}{% if selected_category %}&amp;category={{ selected_category|urlencode }}{% endif %}{% if selected_availability %}&amp;availability={{ selected_availability|urlencode }}{% endif %}{% if selected_status %}&amp;status={{ selected_status|urlencode }}{% endif %}">
                             Next
                         </a>
                     </li>

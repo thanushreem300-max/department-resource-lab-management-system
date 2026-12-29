@@ -7,6 +7,7 @@ from apps.departments.models import Laboratory
 from apps.inventory.models import Resource
 from apps.maintenance.models import MaintenanceTicket, RepairHistory
 from apps.maintenance.services import get_allowed_next_statuses
+from apps.workstations.models import Workstation
 
 
 class StudentSafeResourceChoiceField(forms.ModelChoiceField):
@@ -16,6 +17,15 @@ class StudentSafeResourceChoiceField(forms.ModelChoiceField):
         if obj.brand_model:
             return f"{obj.name} — {obj.brand_model}"
         return obj.name
+
+
+class StudentSafeWorkstationChoiceField(forms.ModelChoiceField):
+    """Render student-facing workstation labels with code and seat only (no hostname/IP/asset tag)."""
+
+    def label_from_instance(self, obj):
+        if obj.seat_location:
+            return f"{obj.code} — {obj.seat_location}"
+        return obj.code
 
 
 class StudentProblemReportForm(forms.Form):
@@ -32,11 +42,22 @@ class StudentProblemReportForm(forms.Form):
     )
     resource = StudentSafeResourceChoiceField(
         queryset=Resource.objects.filter(laboratory__is_active=True)
+        .exclude(status=Resource.ResourceStatus.DECOMMISSIONED)
         .select_related('laboratory')
         .order_by('laboratory__room_number', 'name'),
         required=False,
         label='Affected Equipment (Optional)',
         empty_label='None / General Laboratory Facility',
+    )
+    workstation = StudentSafeWorkstationChoiceField(
+        queryset=Workstation.objects.filter(laboratory__is_active=True)
+        .exclude(status=Workstation.OperationalStatus.DECOMMISSIONED)
+        .exclude(resource__status=Resource.ResourceStatus.DECOMMISSIONED)
+        .select_related('laboratory', 'resource')
+        .order_by('laboratory__room_number', 'code'),
+        required=False,
+        label='Affected Workstation (Optional)',
+        empty_label='None / General Equipment or Facility',
     )
     title = forms.CharField(
         max_length=200,
@@ -69,12 +90,28 @@ class StudentProblemReportForm(forms.Form):
         cleaned_data = super().clean()
         laboratory = cleaned_data.get('laboratory')
         resource = cleaned_data.get('resource')
+        workstation = cleaned_data.get('workstation')
 
         if laboratory and not laboratory.is_active:
             self.add_error('laboratory', 'Selected laboratory is currently inactive.')
 
-        if resource and laboratory and resource.laboratory_id != laboratory.id:
-            self.add_error('resource', 'Selected equipment does not belong to the chosen laboratory.')
+        if resource:
+            if resource.status == Resource.ResourceStatus.DECOMMISSIONED:
+                self.add_error('resource', 'Decommissioned equipment cannot be selected.')
+            elif laboratory and resource.laboratory_id != laboratory.id:
+                self.add_error('resource', 'Selected equipment does not belong to the chosen laboratory.')
+
+        if workstation:
+            if workstation.status == Workstation.OperationalStatus.DECOMMISSIONED:
+                self.add_error('workstation', 'Decommissioned workstations cannot be selected.')
+            elif laboratory and workstation.laboratory_id != laboratory.id:
+                self.add_error('workstation', 'Selected workstation does not belong to the chosen laboratory.')
+            elif not workstation.laboratory.is_active:
+                self.add_error('workstation', 'Selected workstation laboratory is currently inactive.')
+            if resource and workstation.resource_id != resource.id:
+                self.add_error('resource', 'Selected equipment does not match the selected workstation.')
+            elif not resource and not self.errors:
+                cleaned_data['resource'] = workstation.resource
 
         return cleaned_data
 
@@ -87,6 +124,7 @@ class ComplaintStatusUpdateForm(forms.Form):
         (MaintenanceTicket.MaintenanceStatus.IN_PROGRESS, 'In Progress'),
         (MaintenanceTicket.MaintenanceStatus.RESOLVED, 'Resolved'),
         (MaintenanceTicket.MaintenanceStatus.UNABLE_TO_RESOLVE, 'Unable to Resolve'),
+        (MaintenanceTicket.MaintenanceStatus.SCRAPPED, 'Irreparable - Asset Scrapped'),
     ]
 
     status = forms.ChoiceField(
